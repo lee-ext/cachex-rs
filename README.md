@@ -21,7 +21,7 @@
   - Versioned entries (`version: u64`) avoid O(N) removal scans, with automatic zombie compaction and lazy expiration on read.
 - **Monotonic Clock**: Expiration timestamps are stored as `u64` nanosecond offsets from `Instant::now()` (`0` reserved for `NO_TTL`), immune to wall-clock / NTP jumps.
 - **Optional Bounded Capacity**: `.max_entries(n)` uses 5-key sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Resource Cleanup (`Evictable` / `EvictFunc` / `on_evict`) & `take`**: Eviction callbacks are invoked outside shard locks (safe for re-entrant cache calls) at most once per entry. `take(&key)` atomically removes and transfers ownership back without invoking eviction hooks.
+- **Compile-Time Resource Cleanup (`EvictCache<K, V>`) & `take`**: Plain `Cache<K, V>` uses zero-sized `NoEvict` (`const ENABLED: bool = false`) so eviction tracking is completely eliminated at compile time. Use `EvictCache<K, V>` (`Cache<K, V, CallEvictable>`) when `V: Evictable` for pure static dispatch to `V::on_evict(reason)` outside shard locks (exactly once per entry). `take(&key)` atomically removes and transfers ownership back without invoking `on_evict`.
 
 ## Quick Start
 
@@ -56,16 +56,15 @@ fn main() {
 }
 ```
 
-## Keyed Delayed Tasks (`EvictFunc` + `take`)
+## Keyed Delayed Tasks (`EvictCache` + `EvictFunc` + `take`)
 
 ```rust
 use std::time::Duration;
-use cachex::{Cache, EvictFunc, EvictReason};
+use cachex::{EvictCache, EvictFunc, EvictReason};
 
-let tasks = Cache::<String, EvictFunc>::builder()
+let tasks = EvictCache::<String, EvictFunc>::builder()
     .tick_interval(Duration::from_millis(100))
     .wheel_size(600) // 1m near-term window; longer delays use overflow
-    .evictable()
     .build();
 
 // Schedule a delayed task (e.g., message ACK timeout).

@@ -7,33 +7,44 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, Expiry};
-use crate::evict::{EvictHook, EvictReason, Evictable, EvictedEntry};
+use crate::evict::{CallEvictable, EvictPolicy, EvictReason, EvictedEntry, NoEvict};
 use crate::shard::{Clock, Shard};
 
-/// Builder for configuring and constructing a [`Cache`].
-pub struct CacheBuilder<K, V> {
+/// A [`Cache`] whose values implement [`Evictable`](crate::Evictable).
+///
+/// `V::on_evict` is statically dispatched and invoked outside shard locks
+/// (exactly once per entry) on expiration, capacity eviction, deletion,
+/// replacement, or `close()` / `Drop`. Use [`Cache::take`] to remove an entry
+/// and transfer ownership without invoking `on_evict`.
+pub type EvictCache<K, V> = Cache<K, V, CallEvictable>;
+
+/// Builder for configuring and constructing a [`Cache`] or [`EvictCache`].
+pub struct CacheBuilder<K, V, P = NoEvict> {
     cfg: Config,
-    evict_hook: EvictHook<V>,
-    _marker: PhantomData<fn(K)>,
+    policy: P,
+    _marker: PhantomData<fn(K, V)>,
 }
 
-impl<K, V> Default for CacheBuilder<K, V> {
+impl<K, V, P: Default> Default for CacheBuilder<K, V, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V> CacheBuilder<K, V> {
+impl<K, V, P> CacheBuilder<K, V, P> {
     /// Creates a new builder with default settings:
     /// - `shards`: 32
     /// - `tick_interval`: 1s
     /// - `wheel_size`: 3600 (1 hour at 1s tick)
     /// - `max_entries`: 0 (unbounded)
     /// - `default_ttl`: none
-    pub fn new() -> Self {
+    pub fn new() -> Self
+    where
+        P: Default,
+    {
         Self {
             cfg: Config::default(),
-            evict_hook: EvictHook::None,
+            policy: P::default(),
             _marker: PhantomData,
         }
     }
@@ -82,51 +93,30 @@ impl<K, V> CacheBuilder<K, V> {
         self
     }
 
-    /// Registers a custom eviction callback invoked outside shard locks
-    /// whenever an entry is expired, evicted for capacity, deleted, replaced,
-    /// or drained on close.
-    pub fn on_evict<F>(mut self, f: F) -> Self
-    where
-        F: Fn(V, EvictReason) + Send + Sync + 'static,
-    {
-        self.evict_hook = EvictHook::Callback(Arc::new(f));
-        self
-    }
-
-    /// Enables [`Evictable::on_evict`] notifications for value types `V` that
-    /// implement [`Evictable`] (such as [`EvictFunc`](crate::EvictFunc)).
-    ///
-    /// Uses a zero-allocation function pointer with no extra boxing.
-    pub fn evictable(mut self) -> Self
-    where
-        V: Evictable,
-    {
-        self.evict_hook = EvictHook::FnPtr(|v: V, reason: EvictReason| v.on_evict(reason));
-        self
-    }
-
     /// Builds and starts the [`Cache`] with its single background expiration thread.
-    pub fn build(self) -> Cache<K, V>
+    pub fn build(self) -> Cache<K, V, P>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         V: Send + Sync + 'static,
+        P: EvictPolicy<V>,
     {
-        Cache::from_parts(self.cfg, self.evict_hook, Clock::monotonic(), true)
+        Cache::from_parts(self.cfg, self.policy, Clock::monotonic(), true)
     }
 
     #[cfg(test)]
-    pub(crate) fn build_with_mock_clock(self, clock: Clock) -> Cache<K, V>
+    pub(crate) fn build_with_mock_clock(self, clock: Clock) -> Cache<K, V, P>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         V: Send + Sync + 'static,
+        P: EvictPolicy<V>,
     {
-        Cache::from_parts(self.cfg, self.evict_hook, clock, false)
+        Cache::from_parts(self.cfg, self.policy, clock, false)
     }
 }
 
-pub(crate) struct CacheInner<K, V> {
+pub(crate) struct CacheInner<K, V, P> {
     hasher: RandomState,
-    pub(crate) shards: Box<[Shard<K, V>]>,
+    pub(crate) shards: Box<[Shard<K, V, P>]>,
     mask: u64,
     clock: Clock,
     default_ttl: Option<Expiry>,
@@ -140,36 +130,40 @@ pub(crate) struct CacheInner<K, V> {
 /// Backed by per-shard `std::sync::RwLock`, a single-layer time wheel, and a
 /// lazily-sorted overflow buffer driven by a single background OS thread.
 ///
-/// `Cache` is `Send + Sync` and works identically in synchronous code and async
-/// runtimes (such as Tokio) without requiring an async runtime dependency.
+/// Plain `Cache<K, V>` uses [`NoEvict`] (zero-sized) and incurs zero eviction
+/// hook overhead. For values that implement [`Evictable`](crate::Evictable) and
+/// require cleanup callbacks, use [`EvictCache<K, V>`].
 ///
 /// Dropping `Cache` automatically calls [`close`](Self::close) to stop the
 /// background thread and drain entries.
-pub struct Cache<K, V>
+pub struct Cache<K, V, P = NoEvict>
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
-    pub(crate) inner: Arc<CacheInner<K, V>>,
+    pub(crate) inner: Arc<CacheInner<K, V, P>>,
     close_once: Once,
     ticker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl<K, V> Default for Cache<K, V>
+impl<K, V, P> Default for Cache<K, V, P>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     V: Send + Sync + 'static,
+    P: EvictPolicy<V>,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V> Cache<K, V>
+impl<K, V, P> Cache<K, V, P>
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
     /// Creates a new [`CacheBuilder`] to configure the cache.
-    pub fn builder() -> CacheBuilder<K, V> {
+    pub fn builder() -> CacheBuilder<K, V, P> {
         CacheBuilder::new()
     }
 
@@ -182,12 +176,7 @@ where
         CacheBuilder::new().build()
     }
 
-    fn from_parts(
-        cfg: Config,
-        evict_hook: EvictHook<V>,
-        clock: Clock,
-        spawn_ticker: bool,
-    ) -> Self
+    fn from_parts(cfg: Config, policy: P, clock: Clock, spawn_ticker: bool) -> Self
     where
         K: Send + Sync + 'static,
         V: Send + Sync + 'static,
@@ -205,7 +194,7 @@ where
                 clock.clone(),
                 &cfg,
                 max_per_shard,
-                evict_hook.clone(),
+                policy.clone(),
             ));
         }
 
@@ -240,7 +229,7 @@ where
     }
 
     #[inline]
-    fn shard_for<Q>(&self, key: &Q) -> &Shard<K, V>
+    fn shard_for<Q>(&self, key: &Q) -> &Shard<K, V, P>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -251,9 +240,9 @@ where
 
     #[inline]
     fn require_default_ttl(&self) -> Expiry {
-        self.inner
-            .default_ttl
-            .expect("cachex: default TTL not configured; use CacheBuilder::default_ttl or *_with_ttl")
+        self.inner.default_ttl.expect(
+            "cachex: default TTL not configured; use CacheBuilder::default_ttl or *_with_ttl",
+        )
     }
 
     /// Stores `key` with `value` using the cache's default TTL.
@@ -389,7 +378,7 @@ where
     /// eviction callbacks, transferring ownership back to the caller.
     ///
     /// If `key` is absent or already expired, returns `None` (and notifies
-    /// `EvictReason::Expired` if a lazily expired entry was removed).
+    /// `EvictReason::Expired` on [`EvictCache`] if a lazily expired entry was removed).
     pub fn take<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -442,7 +431,7 @@ where
     ///
     /// Each shard is snapshotted lazily under a read lock so user iteration
     /// never holds shard locks.
-    pub fn iter(&self) -> CacheIter<'_, K, V>
+    pub fn iter(&self) -> CacheIter<'_, K, V, P>
     where
         V: Clone,
     {
@@ -456,8 +445,8 @@ where
     /// Stops the background expiration thread, clears all shards, and waits for
     /// cleanup to complete.
     ///
-    /// Remaining entries are drained and notified with [`EvictReason::Closed`]
-    /// (or [`EvictReason::Expired`] if already past their TTL).
+    /// On [`EvictCache`], remaining entries are drained and notified with
+    /// [`EvictReason::Closed`] (or [`EvictReason::Expired`] if already past their TTL).
     /// Calling `close` more than once is safe and idempotent.
     pub fn close(&self) {
         self.close_once.call_once(|| {
@@ -495,9 +484,10 @@ where
     }
 }
 
-impl<K, V> Drop for Cache<K, V>
+impl<K, V, P> Drop for Cache<K, V, P>
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
     fn drop(&mut self) {
         self.close();
@@ -505,19 +495,21 @@ where
 }
 
 /// Iterator over live key-value pairs returned by [`Cache::iter`].
-pub struct CacheIter<'a, K, V>
+pub struct CacheIter<'a, K, V, P = NoEvict>
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
-    cache: &'a Cache<K, V>,
+    cache: &'a Cache<K, V, P>,
     shard_idx: usize,
     current: std::vec::IntoIter<(K, V)>,
 }
 
-impl<'a, K, V> Iterator for CacheIter<'a, K, V>
+impl<'a, K, V, P> Iterator for CacheIter<'a, K, V, P>
 where
     K: Eq + Hash + Clone,
     V: Clone,
+    P: EvictPolicy<V>,
 {
     type Item = (K, V);
 
@@ -539,9 +531,10 @@ where
     }
 }
 
-fn tick_loop<K, V>(inner: Arc<CacheInner<K, V>>, tick_interval: Duration)
+fn tick_loop<K, V, P>(inner: Arc<CacheInner<K, V, P>>, tick_interval: Duration)
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
     let mut evict_buf: Vec<EvictedEntry<V>> = Vec::new();
     let mut next_tick = Instant::now() + tick_interval;

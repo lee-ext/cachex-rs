@@ -5,11 +5,15 @@ use std::thread;
 use std::time::Duration;
 
 use crate::shard::Clock;
-use crate::{Cache, EvictFunc, EvictReason, Evictable, Expiry, NO_TTL};
+use crate::{
+    Cache, CallEvictable, EvictCache, EvictFunc, EvictPolicy, EvictReason, Evictable, Expiry,
+    NO_TTL, NoEvict,
+};
 
-fn advance_and_tick<K, V>(cache: &Cache<K, V>, clock_ns: &AtomicU64, delta: Duration)
+fn advance_and_tick<K, V, P>(cache: &Cache<K, V, P>, clock_ns: &AtomicU64, delta: Duration)
 where
     K: Eq + std::hash::Hash + Clone,
+    P: EvictPolicy<V>,
 {
     let ns = delta.as_nanos() as u64;
     clock_ns.fetch_add(ns, Ordering::AcqRel);
@@ -507,12 +511,11 @@ impl Evictable for TrackedResource {
 #[test]
 fn test_evictable_reasons() {
     let (clock, ns) = Clock::mock();
-    let c = Cache::<String, TrackedResource>::builder()
+    let c = EvictCache::<String, TrackedResource>::builder()
         .shards(1)
         .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .max_entries(3)
-        .evictable()
         .build_with_mock_clock(clock);
 
     let r_replaced = TrackedResource::new();
@@ -565,11 +568,10 @@ fn test_evictable_reentrant_no_deadlock() {
     let (clock, ns) = Clock::mock();
     let calls = Arc::new(AtomicI32::new(0));
     let c = Arc::new(
-        Cache::<String, EvictFunc>::builder()
+        EvictCache::<String, EvictFunc>::builder()
             .shards(1)
             .tick_interval(Duration::from_secs(1))
             .wheel_size(16)
-            .evictable()
             .build_with_mock_clock(clock),
     );
 
@@ -595,12 +597,11 @@ fn test_evictable_reentrant_no_deadlock() {
 #[test]
 fn test_evict_func_with_mpsc_sender() {
     let (clock, ns) = Clock::mock();
-    let c = Cache::<String, EvictFunc>::builder()
+    let c = EvictCache::<String, EvictFunc>::builder()
         .shards(1)
         .tick_interval(Duration::from_secs(1))
         .wheel_size(16)
         .default_ttl(Duration::from_secs(2))
-        .evictable()
         .build_with_mock_clock(clock);
 
     // Verify Send + !Sync types like mpsc::Sender can be captured in EvictFunc.
@@ -620,11 +621,10 @@ fn test_evict_func_with_mpsc_sender() {
 #[test]
 fn test_take_transfers_ownership_without_on_evict() {
     let (clock, ns) = Clock::mock();
-    let c = Cache::<String, TrackedResource>::builder()
+    let c = EvictCache::<String, TrackedResource>::builder()
         .shards(1)
         .tick_interval(Duration::from_secs(10))
         .wheel_size(16)
-        .evictable()
         .build_with_mock_clock(clock);
 
     let live = TrackedResource::new();
@@ -649,11 +649,10 @@ fn test_take_transfers_ownership_without_on_evict() {
 #[test]
 fn test_concurrent_close_prevents_orphan_entries() {
     let c = Arc::new(
-        Cache::<i32, TrackedResource>::builder()
+        EvictCache::<i32, TrackedResource>::builder()
             .shards(8)
             .tick_interval(Duration::from_millis(5))
             .default_ttl(Duration::from_secs(60))
-            .evictable()
             .build(),
     );
 
@@ -687,11 +686,10 @@ fn test_concurrent_close_prevents_orphan_entries() {
 #[test]
 fn test_real_time_background_ticker_expiration() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let c = Cache::<String, EvictFunc>::builder()
+    let c = EvictCache::<String, EvictFunc>::builder()
         .shards(4)
         .tick_interval(Duration::from_millis(20))
         .wheel_size(64)
-        .evictable()
         .build();
 
     c.set_with_ttl(
@@ -707,4 +705,22 @@ fn test_real_time_background_ticker_expiration() {
         .expect("expected background ticker to expire entry");
     assert_eq!(reason, EvictReason::Expired);
     assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_plain_cache_does_not_invoke_evictable_and_policies_are_zst() {
+    assert_eq!(std::mem::size_of::<NoEvict>(), 0);
+    assert_eq!(std::mem::size_of::<CallEvictable>(), 0);
+
+    let c = Cache::<String, TrackedResource>::builder()
+        .shards(4)
+        .default_ttl(NO_TTL)
+        .build();
+
+    let res = TrackedResource::new();
+    c.set("k".into(), res.clone());
+    c.delete("k");
+    c.close();
+
+    assert_eq!(res.calls(), 0);
 }

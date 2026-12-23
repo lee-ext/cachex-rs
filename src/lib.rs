@@ -7,10 +7,9 @@
 //! background OS thread drives every shard's single-layer time wheel and
 //! lazily-sorted overflow buffer.
 //!
-//! Because `Cache` uses synchronous in-memory locks and a single lightweight
-//! background thread, it has **zero external dependencies** and works seamlessly
-//! in both synchronous Rust applications and async runtimes like Tokio (simply
-//! wrap in `Arc<Cache<K, V>>` and call directly without `.await`).
+//! Plain [`Cache<K, V>`] uses zero-sized [`NoEvict`] with compile-time dead-code
+//! elimination for zero eviction-hook overhead. Use [`EvictCache<K, V>`] when
+//! `V: Evictable` for pure static dispatch to [`Evictable::on_evict`].
 
 mod cache;
 mod config;
@@ -18,9 +17,9 @@ mod evict;
 mod shard;
 mod wheel;
 
-pub use cache::{Cache, CacheBuilder, CacheIter};
+pub use cache::{Cache, CacheBuilder, CacheIter, EvictCache};
 pub use config::{Expiry, NO_TTL};
-pub use evict::{EvictFunc, EvictReason, Evictable};
+pub use evict::{CallEvictable, EvictFunc, EvictPolicy, EvictReason, Evictable, NoEvict};
 
 #[cfg(test)]
 mod tests;

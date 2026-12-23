@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{Config, Expiry};
-use crate::evict::{EvictHook, EvictReason, EvictedEntry};
+use crate::evict::{EvictPolicy, EvictReason, EvictedEntry, NoEvict};
 use crate::wheel::{OVERFLOW_COMPACT_MIN_LEN, SLOT_SHRINK_CAP_THRESHOLD, TimeWheel};
 
 const EVICT_SAMPLE_SIZE: usize = 5;
@@ -79,23 +79,19 @@ pub(crate) struct ShardState<K, V> {
 /// A single cache shard, aligned to 128 bytes to prevent false sharing across
 /// both 64-byte (x86-64) and 128-byte (Apple Silicon) cache lines.
 #[repr(align(128))]
-pub(crate) struct Shard<K, V> {
+pub(crate) struct Shard<K, V, P = NoEvict> {
     pub(crate) state: RwLock<ShardState<K, V>>,
     clock: Clock,
     max_entries: usize,
-    evict_hook: EvictHook<V>,
+    policy: P,
 }
 
-impl<K, V> Shard<K, V>
+impl<K, V, P> Shard<K, V, P>
 where
     K: Eq + Hash + Clone,
+    P: EvictPolicy<V>,
 {
-    pub(crate) fn new(
-        clock: Clock,
-        cfg: &Config,
-        max_entries: usize,
-        evict_hook: EvictHook<V>,
-    ) -> Self {
+    pub(crate) fn new(clock: Clock, cfg: &Config, max_entries: usize, policy: P) -> Self {
         let tick_ns = cfg.tick_interval.as_nanos().min(u64::MAX as u128) as u64;
         let now = clock.now_ns();
         Self {
@@ -107,7 +103,7 @@ where
             }),
             clock,
             max_entries,
-            evict_hook,
+            policy,
         }
     }
 
@@ -125,10 +121,7 @@ where
                 return;
             }
             if state.items.contains_key(&key) {
-                let old_val = self.replace_existing_locked(&mut state, &key, value, ttl, now);
-                if let Some((v, reason)) = old_val {
-                    evicted = Some((v, reason));
-                }
+                evicted = replace_existing_locked(&mut state, &key, value, ttl, now);
             } else {
                 if self.max_entries > 0 && state.items.len() >= self.max_entries {
                     evicted = evict_one_locked(&mut state.items, now);
@@ -137,8 +130,10 @@ where
             }
         }
 
-        if let Some((v, reason)) = evicted {
-            self.evict_hook.notify(v, reason);
+        if P::ENABLED
+            && let Some((v, reason)) = evicted
+        {
+            self.policy.on_evict(v, reason);
         }
     }
 
@@ -158,10 +153,7 @@ where
                 if existing.expire_at == 0 || now < existing.expire_at {
                     return false;
                 }
-                let old_val = self.replace_existing_locked(&mut state, &key, value, ttl, now);
-                if let Some((v, reason)) = old_val {
-                    evicted = Some((v, reason));
-                }
+                evicted = replace_existing_locked(&mut state, &key, value, ttl, now);
             } else {
                 if self.max_entries > 0 && state.items.len() >= self.max_entries {
                     evicted = evict_one_locked(&mut state.items, now);
@@ -170,8 +162,10 @@ where
             }
         }
 
-        if let Some((v, reason)) = evicted {
-            self.evict_hook.notify(v, reason);
+        if P::ENABLED
+            && let Some((v, reason)) = evicted
+        {
+            self.policy.on_evict(v, reason);
         }
         true
     }
@@ -240,55 +234,12 @@ where
             }
         }
 
-        if let Some((v, reason)) = evicted {
-            self.evict_hook.notify(v, reason);
+        if P::ENABLED
+            && let Some((v, reason)) = evicted
+        {
+            self.policy.on_evict(v, reason);
         }
         existed_live
-    }
-
-    fn replace_existing_locked(
-        &self,
-        state: &mut ShardState<K, V>,
-        key: &K,
-        value: V,
-        ttl: Expiry,
-        now: u64,
-    ) -> Option<(V, EvictReason)> {
-        let expire_at = add_ttl(now, ttl);
-        let (old_expire_at, old_version) = {
-            let e = state.items.get(key)?;
-            (e.expire_at, e.version)
-        };
-
-        let reason = if old_expire_at > 0 && now >= old_expire_at {
-            EvictReason::Expired
-        } else {
-            EvictReason::Replaced
-        };
-
-        if can_reuse_wheel_slot(&state.wheel, old_expire_at, old_version, expire_at) {
-            let e = state.items.get_mut(key)?;
-            let old_val = std::mem::replace(&mut e.value, value);
-            e.expire_at = expire_at;
-            return Some((old_val, reason));
-        }
-
-        state.version = state.version.wrapping_add(1);
-        let mut version = state.version & !IN_WHEEL_FLAG;
-        if expire_at > 0 {
-            let (_, in_wheel) = state.wheel.scheduled_tick(expire_at);
-            if in_wheel {
-                version |= IN_WHEEL_FLAG;
-            }
-            state.wheel.add(key.clone(), version, expire_at);
-            maybe_compact_overflow_locked(state);
-        }
-
-        let e = state.items.get_mut(key)?;
-        let old_val = std::mem::replace(&mut e.value, value);
-        e.expire_at = expire_at;
-        e.version = version;
-        Some((old_val, reason))
     }
 
     pub(crate) fn get_with<Q, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<(R, Expiry)>
@@ -345,7 +296,9 @@ where
         };
 
         if existing.expire_at > 0 && self.clock.now_ns() >= existing.expire_at {
-            self.evict_hook.notify(existing.value, EvictReason::Expired);
+            if P::ENABLED {
+                self.policy.on_evict(existing.value, EvictReason::Expired);
+            }
             return None;
         }
         Some(existing.value)
@@ -368,15 +321,15 @@ where
             removed
         };
 
-        if let Some(existing) = removed
-            && self.evict_hook.is_enabled()
+        if P::ENABLED
+            && let Some(existing) = removed
         {
             let reason = if existing.expire_at > 0 && self.clock.now_ns() >= existing.expire_at {
                 EvictReason::Expired
             } else {
                 EvictReason::Deleted
             };
-            self.evict_hook.notify(existing.value, reason);
+            self.policy.on_evict(existing.value, reason);
         }
     }
 
@@ -400,7 +353,7 @@ where
             if mark_closed {
                 state.closed = true;
             }
-            if self.evict_hook.is_enabled() && !state.items.is_empty() {
+            if P::ENABLED && !state.items.is_empty() {
                 drained = state
                     .items
                     .drain()
@@ -423,8 +376,10 @@ where
             state.wheel.reset(now);
         }
 
-        for item in drained {
-            self.evict_hook.notify(item.value, item.reason);
+        if P::ENABLED {
+            for item in drained {
+                self.policy.on_evict(item.value, item.reason);
+            }
         }
     }
 
@@ -456,7 +411,6 @@ where
                 return;
             }
             let ShardState { items, wheel, .. } = &mut *state;
-            let has_hook = self.evict_hook.is_enabled();
             wheel.advance(now, |key, version| {
                 let expired = matches!(
                     items.get(&key),
@@ -464,7 +418,7 @@ where
                 );
                 if expired
                     && let Some(removed) = items.remove(&key)
-                    && has_hook
+                    && P::ENABLED
                 {
                     buf.push(EvictedEntry {
                         value: removed.value,
@@ -474,15 +428,62 @@ where
             });
         }
 
-        if !buf.is_empty() {
+        if P::ENABLED && !buf.is_empty() {
             for item in buf.drain(..) {
-                self.evict_hook.notify(item.value, item.reason);
+                self.policy.on_evict(item.value, item.reason);
             }
             if buf.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
                 *buf = Vec::new();
             }
         }
     }
+}
+
+fn replace_existing_locked<K, V>(
+    state: &mut ShardState<K, V>,
+    key: &K,
+    value: V,
+    ttl: Expiry,
+    now: u64,
+) -> Option<(V, EvictReason)>
+where
+    K: Eq + Hash + Clone,
+{
+    let expire_at = add_ttl(now, ttl);
+    let (old_expire_at, old_version) = {
+        let e = state.items.get(key)?;
+        (e.expire_at, e.version)
+    };
+
+    let reason = if old_expire_at > 0 && now >= old_expire_at {
+        EvictReason::Expired
+    } else {
+        EvictReason::Replaced
+    };
+
+    if can_reuse_wheel_slot(&state.wheel, old_expire_at, old_version, expire_at) {
+        let e = state.items.get_mut(key)?;
+        let old_val = std::mem::replace(&mut e.value, value);
+        e.expire_at = expire_at;
+        return Some((old_val, reason));
+    }
+
+    state.version = state.version.wrapping_add(1);
+    let mut version = state.version & !IN_WHEEL_FLAG;
+    if expire_at > 0 {
+        let (_, in_wheel) = state.wheel.scheduled_tick(expire_at);
+        if in_wheel {
+            version |= IN_WHEEL_FLAG;
+        }
+        state.wheel.add(key.clone(), version, expire_at);
+        maybe_compact_overflow_locked(state);
+    }
+
+    let e = state.items.get_mut(key)?;
+    let old_val = std::mem::replace(&mut e.value, value);
+    e.expire_at = expire_at;
+    e.version = version;
+    Some((old_val, reason))
 }
 
 #[inline]

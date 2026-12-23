@@ -1,5 +1,4 @@
 use std::fmt;
-use std::sync::Arc;
 
 /// Describes why a cache entry was removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,12 +36,10 @@ impl fmt::Display for EvictReason {
 }
 
 /// Trait implemented by cached value types `V` to release resources or run
-/// delayed actions when an entry leaves the cache.
-///
-/// Enable invocation via [`CacheBuilder::evictable`](crate::CacheBuilder::evictable).
+/// delayed actions when an entry leaves an [`EvictCache`](crate::EvictCache).
 ///
 /// `on_evict` is always invoked **outside** shard locks (safe to call back into
-/// `Cache`) and is guaranteed to run at most once per stored entry. Keep
+/// `EvictCache`) and is guaranteed to run at most once per stored entry. Keep
 /// `on_evict` lightweight and non-blocking; offload slow I/O to a worker pool or
 /// async channel.
 pub trait Evictable {
@@ -50,8 +47,46 @@ pub trait Evictable {
     fn on_evict(self, reason: EvictReason);
 }
 
+/// Compile-time eviction dispatch policy for [`Cache`](crate::Cache).
+///
+/// Using zero-sized types ([`NoEvict`] and [`CallEvictable`]) enables pure
+/// static dispatch and compile-time dead-code elimination of eviction tracking
+/// on plain [`Cache`](crate::Cache) instances.
+pub trait EvictPolicy<V>: Send + Sync + Clone + Default + 'static {
+    /// Whether eviction notifications are active for this policy.
+    const ENABLED: bool;
+
+    /// Invoked outside shard locks when an entry is evicted.
+    fn on_evict(&self, value: V, reason: EvictReason);
+}
+
+/// Zero-sized eviction policy for plain [`Cache`](crate::Cache) (no callbacks).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoEvict;
+
+impl<V> EvictPolicy<V> for NoEvict {
+    const ENABLED: bool = false;
+
+    #[inline(always)]
+    fn on_evict(&self, _value: V, _reason: EvictReason) {}
+}
+
+/// Zero-sized eviction policy for [`EvictCache`](crate::EvictCache) that
+/// statically dispatches to [`Evictable::on_evict`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallEvictable;
+
+impl<V: Evictable> EvictPolicy<V> for CallEvictable {
+    const ENABLED: bool = true;
+
+    #[inline(always)]
+    fn on_evict(&self, value: V, reason: EvictReason) {
+        value.on_evict(reason);
+    }
+}
+
 /// Adapts a closure (`FnOnce(EvictReason) + Send + 'static`) to [`Evictable`],
-/// allowing `Cache<K, EvictFunc>` to serve as a keyed delayed-task wheel.
+/// allowing `EvictCache<K, EvictFunc>` to serve as a keyed delayed-task wheel.
 pub struct EvictFunc(Option<Box<dyn FnOnce(EvictReason) + Send + 'static>>);
 
 // SAFETY: `EvictFunc` never exposes a shared reference (`&F`) to the underlying
@@ -109,36 +144,4 @@ impl fmt::Debug for EvictFunc {
 pub(crate) struct EvictedEntry<V> {
     pub(crate) value: V,
     pub(crate) reason: EvictReason,
-}
-
-pub(crate) enum EvictHook<V> {
-    None,
-    FnPtr(fn(V, EvictReason)),
-    Callback(Arc<dyn Fn(V, EvictReason) + Send + Sync>),
-}
-
-impl<V> Clone for EvictHook<V> {
-    fn clone(&self) -> Self {
-        match self {
-            EvictHook::None => EvictHook::None,
-            EvictHook::FnPtr(f) => EvictHook::FnPtr(*f),
-            EvictHook::Callback(cb) => EvictHook::Callback(Arc::clone(cb)),
-        }
-    }
-}
-
-impl<V> EvictHook<V> {
-    #[inline]
-    pub(crate) fn is_enabled(&self) -> bool {
-        !matches!(self, EvictHook::None)
-    }
-
-    #[inline]
-    pub(crate) fn notify(&self, value: V, reason: EvictReason) {
-        match self {
-            EvictHook::None => {}
-            EvictHook::FnPtr(f) => f(value, reason),
-            EvictHook::Callback(cb) => cb(value, reason),
-        }
-    }
 }
