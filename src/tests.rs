@@ -1,23 +1,88 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::shard::Clock;
+use crate::cache::AdaptiveScheduler;
+use crate::config::{Config, FIXED_TICK_MS};
+use crate::evict::NoEvict;
+use crate::shard::{Clock, Shard};
+use crate::wheel::{ScheduleTier, TimeWheel};
 use crate::{
     Cache, CallEvictable, EvictCache, EvictFunc, EvictPolicy, EvictReason, Evictable, Expiry,
-    NO_TTL, NoEvict,
+    NO_TTL,
 };
 
-fn advance_and_tick<K, V, P>(cache: &Cache<K, V, P>, clock_ns: &AtomicU64, delta: Duration)
-where
-    K: Eq + std::hash::Hash + Clone,
-    P: EvictPolicy<V>,
-{
-    let ns = delta.as_nanos() as u64;
-    clock_ns.fetch_add(ns, Ordering::AcqRel);
-    cache.tick_now();
+/// Deterministic driver over a mock millisecond clock that executes the exact
+/// same [`AdaptiveScheduler`] logic as the live background thread.
+struct MockDriver {
+    clock_ms: Arc<AtomicU64>,
+    scheduler: AdaptiveScheduler,
+}
+
+impl MockDriver {
+    fn new(clock: &Clock, clock_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            clock_ms,
+            scheduler: AdaptiveScheduler::new(clock.now_ms()),
+        }
+    }
+
+    fn sleep<K, V, P>(&mut self, cache: &Cache<K, V, P>, delta: Duration)
+    where
+        K: Eq + std::hash::Hash + Clone,
+        P: EvictPolicy<V>,
+    {
+        let start = self.clock_ms.load(Ordering::Acquire);
+        let delta_ms = delta.as_millis() as u64;
+        let target = start.saturating_add(delta_ms);
+        let mut evict_buf = Vec::new();
+
+        // For huge multi-hour test jumps (> 2 minutes), fast-forward directly to
+        // exercise the `now_tick - current_tick >= wheel_size` branch cleanly.
+        if delta_ms > 120_000 {
+            self.clock_ms.store(target, Ordering::Release);
+            let now = cache.inner.clock.now_ms();
+            let _ = self.scheduler.step(&cache.inner, now, &mut evict_buf);
+            return;
+        }
+
+        // First compute the immediate next scheduled wakeup at current mock time
+        // (picking up any `near` entries inserted since the last step).
+        let Some(mut next_fire) =
+            self.scheduler
+                .step(&cache.inner, cache.inner.clock.now_ms(), &mut evict_buf)
+        else {
+            return;
+        };
+
+        // Note: `Clock::now_ms()` returns `clock_ms + 1` (NonZeroU64), so
+        // `target_now_ms = target + 1`.
+        let target_now_ms = target.saturating_add(1);
+        while next_fire <= target_now_ms {
+            let new_clock_ms = next_fire.saturating_sub(1);
+            if new_clock_ms > self.clock_ms.load(Ordering::Acquire) {
+                self.clock_ms.store(new_clock_ms, Ordering::Release);
+            }
+            let Some(fire) =
+                self.scheduler
+                    .step(&cache.inner, cache.inner.clock.now_ms(), &mut evict_buf)
+            else {
+                return;
+            };
+            if fire <= next_fire {
+                // Ensure forward progress if fire == current time.
+                if fire == next_fire && next_fire == target_now_ms {
+                    break;
+                }
+                next_fire = fire.max(next_fire + 1);
+            } else {
+                next_fire = fire;
+            }
+        }
+        self.clock_ms.store(target, Ordering::Release);
+    }
 }
 
 #[test]
@@ -51,11 +116,11 @@ fn test_basic_set_get_delete_clear() {
 
 #[test]
 fn test_default_ttl() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
         .default_ttl(Duration::from_secs(5))
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .build_with_mock_clock(clock);
 
@@ -64,17 +129,17 @@ fn test_default_ttl() {
     assert!(c.set_nx("nx".into(), "v3".into()));
 
     // Touch renews "default" after 3s with another 5s default TTL.
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     assert!(c.touch("default"));
 
     // At t=6s: "nx" expired (5s), "default" still alive (renewed at 3s -> 8s), "perm" alive.
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     assert_eq!(c.get("nx"), None);
     assert_eq!(c.get("default"), Some("v1".into()));
     assert_eq!(c.get_with_ttl("perm"), Some(("v2".into(), Expiry::Never)));
 
     // At t=9s: "default" expired, "perm" still alive.
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     assert_eq!(c.get("default"), None);
     assert!(c.has("perm"));
 }
@@ -125,46 +190,165 @@ fn test_composite_struct_key() {
 }
 
 #[test]
-fn test_lazy_expiration() {
-    let (clock, ns) = Clock::mock();
-    let c = Cache::<String, String>::builder()
-        .shards(1)
-        .tick_interval(Duration::from_secs(10))
+fn test_lazy_expiration_before_tick() {
+    let (clock, ms) = Clock::mock();
+    let s = Shard::<String, String, NoEvict>::new(clock, &Config::default(), 0, NoEvict);
+
+    s.set(
+        "k".into(),
+        "v".into(),
+        Expiry::After(Duration::from_millis(500)),
+    );
+    assert_eq!(s.get_with("k", Clone::clone).map(|(v, _)| v), Some("v".into()));
+
+    // Advance past TTL without running any background tick.
+    ms.fetch_add(500, Ordering::AcqRel);
+    assert!(s.get_with("k", Clone::clone).is_none());
+    assert!(!s.has("k"));
+}
+
+#[test]
+fn test_sub_tick_precision_within_5ms() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    // 10s wheel window: tests near (<1s), wheel (1..10s), and overflow (>10s).
+    let c = EvictCache::<String, EvictFunc>::builder()
+        .shards(4)
+        .wheel_size(10)
+        .build_with_mock_clock(clock);
+
+    let ttls = [
+        Duration::from_millis(20),
+        Duration::from_millis(50),
+        Duration::from_millis(350),
+        Duration::from_millis(1250),
+        Duration::from_millis(3250),
+        Duration::from_millis(12350), // overflow -> wheel -> near
+    ];
+
+    let fired_at: Vec<Arc<AtomicU64>> = (0..ttls.len()).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    for (i, &ttl) in ttls.iter().enumerate() {
+        let slot = Arc::clone(&fired_at[i]);
+        let clock_ref = Arc::clone(&ms);
+        c.set_with_ttl(
+            format!("k-{i}"),
+            EvictFunc::new(move |reason| {
+                if reason == EvictReason::Expired {
+                    slot.store(clock_ref.load(Ordering::Acquire), Ordering::Release);
+                }
+            }),
+            ttl,
+        );
+    }
+
+    driver.sleep(&c, Duration::from_secs(13));
+
+    for (i, &ttl) in ttls.iter().enumerate() {
+        let want_ms = ttl.as_millis() as u64;
+        let got_ms = fired_at[i].load(Ordering::Acquire);
+        assert!(
+            got_ms >= want_ms && got_ms - want_ms <= 5,
+            "ttl {ttl:?}: fired at {got_ms}ms, want [{want_ms}ms, {}ms]",
+            want_ms + 5
+        );
+    }
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_burst_short_ttls_coalesced_within_5ms() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = EvictCache::<usize, EvictFunc>::builder()
+        .shards(8)
         .wheel_size(16)
         .build_with_mock_clock(clock);
 
-    c.set_with_ttl("k".into(), "v".into(), Duration::from_millis(500));
-    assert_eq!(c.get("k"), Some("v".into()));
+    const COUNT: usize = 200;
+    let fired_at: Vec<Arc<AtomicU64>> = (0..COUNT).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    for (i, slot_arc) in fired_at.iter().enumerate() {
+        let slot = Arc::clone(slot_arc);
+        let clock_ref = Arc::clone(&ms);
+        let ttl = Duration::from_millis((i + 1) as u64);
+        c.set_with_ttl(
+            i,
+            EvictFunc::new(move |reason| {
+                if reason == EvictReason::Expired {
+                    slot.store(clock_ref.load(Ordering::Acquire), Ordering::Release);
+                }
+            }),
+            ttl,
+        );
+    }
 
-    // Advance past TTL without ticking the wheel.
-    ns.fetch_add(Duration::from_millis(600).as_nanos() as u64, Ordering::AcqRel);
-    assert_eq!(c.get("k"), None);
-    assert!(!c.has("k"));
+    driver.sleep(&c, Duration::from_millis(250));
+
+    for (i, slot) in fired_at.iter().enumerate() {
+        let want_ms = (i + 1) as u64;
+        let got_ms = slot.load(Ordering::Acquire);
+        assert!(
+            got_ms >= want_ms && got_ms - want_ms <= 5,
+            "item {i} (ttl={want_ms}ms): fired at {got_ms}ms, want [{want_ms}ms, {}ms]",
+            want_ms + 5
+        );
+    }
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_idle_tick_pre_sorts_overflow() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, String>::builder()
+        .shards(1)
+        .wheel_size(60)
+        .build_with_mock_clock(clock);
+
+    // Add unsorted long-TTL entries (> 60s) into overflow.
+    c.set_with_ttl("long3".into(), "3".into(), Duration::from_secs(3 * 3600));
+    c.set_with_ttl("long1".into(), "1".into(), Duration::from_secs(3600));
+    c.set_with_ttl("long2".into(), "2".into(), Duration::from_secs(2 * 3600));
+
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(!state.wheel.overflow_sorted);
+    }
+
+    // Advance 35 idle ticks (well before the 60s wheel revolution).
+    driver.sleep(&c, Duration::from_secs(35));
+
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(
+            state.wheel.overflow_sorted,
+            "expected idle wheel tick to pre-sort overflow before revolution"
+        );
+    }
 }
 
 #[test]
 fn test_time_wheel_proactive_expiration() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, i32>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(10)
         .build_with_mock_clock(clock);
 
     c.set_with_ttl("short".into(), 100, Duration::from_secs(3));
     assert_eq!(c.get("short"), Some(100));
 
-    advance_and_tick(&c, &ns, Duration::from_secs(4));
+    driver.sleep(&c, Duration::from_secs(4));
     assert_eq!(c.len(), 0);
     assert_eq!(c.get("short"), None);
 }
 
 #[test]
 fn test_overflow_lazy_sort_and_promotion() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .build_with_mock_clock(clock);
 
@@ -176,51 +360,51 @@ fn test_overflow_lazy_sort_and_promotion() {
     assert_eq!(c.len(), 4);
 
     // Advance 95s: "ninety_sec" promoted at 60s and expired at 90s.
-    advance_and_tick(&c, &ns, Duration::from_secs(95));
+    driver.sleep(&c, Duration::from_secs(95));
     assert_eq!(c.get("ninety_sec"), None);
     assert_eq!(c.get("three_min"), Some("3m".into()));
 
     // Advance 2 hours.
-    advance_and_tick(&c, &ns, Duration::from_secs(2 * 3600));
+    driver.sleep(&c, Duration::from_secs(2 * 3600));
     assert_eq!(c.get("three_min"), None);
     assert_eq!(c.get("two_hours"), None);
     assert_eq!(c.get("week"), Some("7d".into()));
 
     // Advance 7 days.
-    advance_and_tick(&c, &ns, Duration::from_secs(7 * 24 * 3600));
+    driver.sleep(&c, Duration::from_secs(7 * 24 * 3600));
     assert_eq!(c.len(), 0);
 }
 
 #[test]
 fn test_overwrite_zombie_does_not_delete_new_value() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(16)
         .build_with_mock_clock(clock);
 
     c.set_with_ttl("k".into(), "v1".into(), Duration::from_secs(2));
-    advance_and_tick(&c, &ns, Duration::from_secs(1));
+    driver.sleep(&c, Duration::from_secs(1));
 
     // Overwrite with longer TTL before v1 expires.
     c.set_with_ttl("k".into(), "v2".into(), Duration::from_secs(10));
 
     // Advance past v1's original expiration (2s).
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     assert_eq!(c.get("k"), Some("v2".into()));
 
     // Advance past v2's expiration.
-    advance_and_tick(&c, &ns, Duration::from_secs(9));
+    driver.sleep(&c, Duration::from_secs(9));
     assert_eq!(c.get("k"), None);
 }
 
 #[test]
 fn test_overflow_zombie_compaction() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, i32>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(10)
         .build_with_mock_clock(clock);
 
@@ -230,25 +414,28 @@ fn test_overflow_zombie_compaction() {
     assert_eq!(c.get("hot"), Some(199));
     assert_eq!(c.len(), 1);
 
-    advance_and_tick(&c, &ns, Duration::from_secs(3602));
+    driver.sleep(&c, Duration::from_secs(3602));
     assert_eq!(c.len(), 0);
 }
 
 #[test]
 fn test_get_with_ttl() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .default_ttl(NO_TTL)
         .build_with_mock_clock(clock);
 
     c.set("perm".into(), "forever".into());
     c.set_with_ttl("temp".into(), "ephemeral".into(), Duration::from_secs(10));
 
-    assert_eq!(c.get_with_ttl("perm"), Some(("forever".into(), Expiry::Never)));
+    assert_eq!(
+        c.get_with_ttl("perm"),
+        Some(("forever".into(), Expiry::Never))
+    );
 
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     let (v, ttl) = c.get_with_ttl("temp").expect("expected temp to be live");
     assert_eq!(v, "ephemeral");
     assert_eq!(ttl, Expiry::After(Duration::from_secs(7)));
@@ -307,7 +494,6 @@ fn test_close_idempotent_and_safe() {
     let c = Arc::new(
         Cache::<String, i32>::builder()
             .shards(8)
-            .tick_interval(Duration::from_millis(10))
             .default_ttl(Duration::from_secs(1))
             .build(),
     );
@@ -367,10 +553,10 @@ fn test_concurrent_read_write() {
 
 #[test]
 fn test_same_tick_overwrite_reuses_wheel_slot() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, i32>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .default_ttl(Duration::from_secs(10))
         .build_with_mock_clock(clock);
@@ -386,16 +572,16 @@ fn test_same_tick_overwrite_reuses_wheel_slot() {
     assert_eq!(total_wheel_items, 1);
     assert_eq!(c.get("hot"), Some(999));
 
-    advance_and_tick(&c, &ns, Duration::from_secs(11));
+    driver.sleep(&c, Duration::from_secs(11));
     assert_eq!(c.get("hot"), None);
 }
 
 #[test]
 fn test_set_nx() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(10))
         .wheel_size(16)
         .build_with_mock_clock(clock);
 
@@ -403,35 +589,37 @@ fn test_set_nx() {
     assert!(!c.set_nx_with_ttl("msg:1".into(), "second".into(), Duration::from_secs(1)));
     assert_eq!(c.get("msg:1"), Some("first".into()));
 
-    // After lazy expiration (before wheel tick), set_nx_with_ttl must succeed again.
-    ns.fetch_add(Duration::from_millis(1500).as_nanos() as u64, Ordering::AcqRel);
+    driver.sleep(&c, Duration::from_millis(1100));
     assert!(c.set_nx_with_ttl("msg:1".into(), "second".into(), Duration::from_secs(5)));
     assert_eq!(c.get("msg:1"), Some("second".into()));
 }
 
 #[test]
 fn test_touch() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .build_with_mock_clock(clock);
 
     assert!(!c.touch_with_ttl("missing", Duration::from_secs(60)));
 
     c.set_with_ttl("sess:1".into(), "online".into(), Duration::from_secs(3));
-    advance_and_tick(&c, &ns, Duration::from_secs(2));
+    driver.sleep(&c, Duration::from_secs(2));
 
     // Renew TTL to 10s before original 3s expiration.
     assert!(c.touch_with_ttl("sess:1", Duration::from_secs(10)));
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_secs(3));
     assert_eq!(c.get("sess:1"), Some("online".into()));
 
     // Touch with NO_TTL removes expiration.
     assert!(c.touch_with_ttl("sess:1", NO_TTL));
-    advance_and_tick(&c, &ns, Duration::from_secs(30));
-    assert_eq!(c.get_with_ttl("sess:1"), Some(("online".into(), Expiry::Never)));
+    driver.sleep(&c, Duration::from_secs(30));
+    assert_eq!(
+        c.get_with_ttl("sess:1"),
+        Some(("online".into(), Expiry::Never))
+    );
 
     // Touch with Duration::ZERO expires (deletes) the key immediately.
     assert!(c.touch_with_ttl("sess:1", Duration::ZERO));
@@ -459,10 +647,10 @@ fn test_zero_ttl_immediate_expire() {
 
 #[test]
 fn test_overflow_shrink_on_empty() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<i32, i32>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(10)
         .default_ttl(Duration::from_secs(60))
         .build_with_mock_clock(clock);
@@ -471,7 +659,7 @@ fn test_overflow_shrink_on_empty() {
         c.set(i, i);
     }
 
-    advance_and_tick(&c, &ns, Duration::from_secs(70));
+    driver.sleep(&c, Duration::from_secs(70));
 
     let state = c.inner.shards[0].state.read().unwrap();
     assert_eq!(state.wheel.overflow.len(), 0);
@@ -510,10 +698,10 @@ impl Evictable for TrackedResource {
 
 #[test]
 fn test_evictable_reasons() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = EvictCache::<String, TrackedResource>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(60)
         .max_entries(3)
         .build_with_mock_clock(clock);
@@ -536,7 +724,7 @@ fn test_evictable_reasons() {
 
     // 3. Expired (proactive wheel tick)
     c.set_with_ttl("exp".into(), r_expired.clone(), Duration::from_secs(2));
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_millis(2010));
     assert_eq!(r_expired.calls(), 1);
     assert_eq!(r_expired.reason(), EvictReason::Expired as i32);
 
@@ -565,12 +753,12 @@ fn test_evictable_reasons() {
 
 #[test]
 fn test_evictable_reentrant_no_deadlock() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let calls = Arc::new(AtomicI32::new(0));
     let c = Arc::new(
         EvictCache::<String, EvictFunc>::builder()
             .shards(1)
-            .tick_interval(Duration::from_secs(1))
             .wheel_size(16)
             .build_with_mock_clock(clock),
     );
@@ -586,22 +774,22 @@ fn test_evictable_reentrant_no_deadlock() {
             let _ = c2.has("other");
             c2.set_with_ttl("reborn".into(), EvictFunc::new(|_| {}), Duration::from_secs(60));
         }),
-        Duration::from_secs(2),
+        Duration::from_millis(1500),
     );
 
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_millis(1510));
     assert_eq!(calls.load(Ordering::Acquire), 1);
     assert!(c.has("reborn"));
 }
 
 #[test]
 fn test_evict_func_with_mpsc_sender() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = EvictCache::<String, EvictFunc>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(1))
         .wheel_size(16)
-        .default_ttl(Duration::from_secs(2))
+        .default_ttl(Duration::from_millis(250))
         .build_with_mock_clock(clock);
 
     // Verify Send + !Sync types like mpsc::Sender can be captured in EvictFunc.
@@ -613,18 +801,17 @@ fn test_evict_func_with_mpsc_sender() {
         }),
     );
 
-    advance_and_tick(&c, &ns, Duration::from_secs(3));
+    driver.sleep(&c, Duration::from_millis(260));
     assert_eq!(rx.try_recv(), Ok(EvictReason::Expired));
 }
 
 #[test]
 fn test_take_transfers_ownership_without_on_evict() {
-    let (clock, ns) = Clock::mock();
+    let (clock, ms) = Clock::mock();
     let c = EvictCache::<String, TrackedResource>::builder()
         .shards(1)
-        .tick_interval(Duration::from_secs(10))
         .wheel_size(16)
-        .build_with_mock_clock(clock);
+        .build_with_mock_clock(clock.clone());
 
     let live = TrackedResource::new();
     c.set_with_ttl("live".into(), live.clone(), Duration::from_secs(60));
@@ -635,12 +822,23 @@ fn test_take_transfers_ownership_without_on_evict() {
     assert!(!c.has("live"));
     assert!(c.take("live").is_none());
 
-    // Take on a lazily expired entry returns None and fires EvictReason::Expired once.
+    // Take on a lazily expired entry directly (before background tick) returns
+    // None and fires EvictReason::Expired once.
+    let s = Shard::<String, TrackedResource, CallEvictable>::new(
+        clock,
+        &Config::default(),
+        0,
+        CallEvictable,
+    );
     let expired = TrackedResource::new();
-    c.set_with_ttl("exp".into(), expired.clone(), Duration::from_secs(1));
-    ns.fetch_add(Duration::from_secs(2).as_nanos() as u64, Ordering::AcqRel);
+    s.set(
+        "exp".into(),
+        expired.clone(),
+        Expiry::After(Duration::from_secs(1)),
+    );
+    ms.fetch_add(1100, Ordering::AcqRel);
 
-    assert!(c.take("exp").is_none());
+    assert!(s.take("exp").is_none());
     assert_eq!(expired.calls(), 1);
     assert_eq!(expired.reason(), EvictReason::Expired as i32);
 }
@@ -650,7 +848,6 @@ fn test_concurrent_close_prevents_orphan_entries() {
     let c = Arc::new(
         EvictCache::<i32, TrackedResource>::builder()
             .shards(8)
-            .tick_interval(Duration::from_millis(5))
             .default_ttl(Duration::from_secs(60))
             .build(),
     );
@@ -683,26 +880,32 @@ fn test_concurrent_close_prevents_orphan_entries() {
 }
 
 #[test]
-fn test_real_time_background_ticker_expiration() {
+fn test_real_time_adaptive_early_wakeup_expiration() {
     let (tx, rx) = std::sync::mpsc::channel();
+    // Notice: no tick_interval configured — fixed 1s wheel wakes up early in ~50ms!
     let c = EvictCache::<String, EvictFunc>::builder()
         .shards(4)
-        .tick_interval(Duration::from_millis(20))
         .wheel_size(64)
         .build();
 
+    let start = Instant::now();
     c.set_with_ttl(
         "ack:1".into(),
         EvictFunc::new(move |reason| {
-            let _ = tx.send(reason);
+            let _ = tx.send((reason, Instant::now()));
         }),
         Duration::from_millis(50),
     );
 
-    let reason = rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("expected background ticker to expire entry");
+    let (reason, fired) = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("expected adaptive early wakeup to expire entry well before 1s");
     assert_eq!(reason, EvictReason::Expired);
+    let elapsed = fired.duration_since(start);
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_millis(500),
+        "expected sub-second adaptive wakeup around 50ms, got {elapsed:?}"
+    );
     assert_eq!(c.len(), 0);
 }
 
@@ -722,4 +925,143 @@ fn test_plain_cache_does_not_invoke_evictable_and_policies_are_zst() {
     c.close();
 
     assert_eq!(res.calls(), 0);
+}
+
+#[test]
+fn test_sub_millisecond_ttl_rounds_up_to_1ms() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(16)
+        .build_with_mock_clock(clock);
+
+    // Sub-millisecond positive TTL rounds up to 1ms rather than expiring immediately.
+    c.set_with_ttl("subms".into(), 7, Duration::from_micros(100));
+    assert_eq!(
+        c.get_with_ttl("subms"),
+        Some((7, Expiry::After(Duration::from_millis(1))))
+    );
+
+    driver.sleep(&c, Duration::from_millis(1));
+    assert_eq!(c.get("subms"), None);
+
+    // 5ms sub-wheel slot cleans up proactively within 5ms.
+    driver.sleep(&c, Duration::from_millis(4));
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_same_sub_slot_overwrite_reuses_version() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(16)
+        .build_with_mock_clock(clock);
+
+    for i in 0..1000 {
+        c.set_with_ttl("fast".into(), i, Duration::from_millis(50));
+    }
+
+    let total_sub_items: usize = {
+        let state = c.inner.shards[0].state.read().unwrap();
+        state.wheel.sub_slots.iter().map(|slot| slot.len()).sum()
+    };
+    assert_eq!(total_sub_items, 1);
+    assert_eq!(c.get("fast"), Some(999));
+
+    driver.sleep(&c, Duration::from_millis(55));
+    assert_eq!(c.get("fast"), None);
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_off_lock_overflow_sort_merge_and_clear() {
+    let mut w = TimeWheel::<String>::new(10, FIXED_TICK_MS, 1);
+    w.add_classified("a".into(), 1, 50_001, 50, ScheduleTier::Overflow);
+    w.add_classified("b".into(), 2, 20_001, 20, ScheduleTier::Overflow);
+    w.add_classified("c".into(), 3, 40_001, 40, ScheduleTier::Overflow);
+
+    let (mut batch, epoch_gen) = w.take_overflow_for_sort();
+    crate::wheel::sort_expire_items_desc(&mut batch);
+
+    // Simulate concurrent Set appending while batch is sorted off-lock.
+    w.add_classified("d".into(), 4, 30_001, 30, ScheduleTier::Overflow);
+    w.return_sorted_overflow(batch, epoch_gen);
+
+    assert_eq!(w.overflow.len(), 4);
+    assert!(
+        !w.overflow_sorted,
+        "expected overflow_sorted=false when concurrent appends occurred during sort"
+    );
+
+    // Simulate Clear() (reset) while another sort batch is in flight.
+    let (mut batch2, epoch_gen2) = w.take_overflow_for_sort();
+    crate::wheel::sort_expire_items_desc(&mut batch2);
+    w.reset(1001);
+    w.return_sorted_overflow(batch2, epoch_gen2);
+    assert_eq!(
+        w.overflow.len(),
+        0,
+        "expected stale off-lock batch discarded after reset"
+    );
+}
+
+#[test]
+fn test_evict_workers_burst_and_close() {
+    let c = EvictCache::<usize, EvictFunc>::builder()
+        .shards(4)
+        .wheel_size(16)
+        .evict_workers(4)
+        .build();
+
+    const TOTAL: usize = 600;
+    let expired_count = Arc::new(AtomicI32::new(0));
+    for i in 0..TOTAL {
+        let counter = Arc::clone(&expired_count);
+        c.set_with_ttl(
+            i,
+            EvictFunc::new(move |reason| {
+                if reason == EvictReason::Expired {
+                    // Simulate moderately slow callback work.
+                    thread::sleep(Duration::from_micros(200));
+                    counter.fetch_add(1, Ordering::AcqRel);
+                }
+            }),
+            Duration::from_millis(40),
+        );
+    }
+
+    // A later key at 70ms should still expire out of the cache promptly even
+    // while workers execute the 40ms burst callbacks concurrently.
+    let second_fired = Arc::new(AtomicBool::new(false));
+    let second_flag = Arc::clone(&second_fired);
+    c.set_with_ttl(
+        TOTAL + 1,
+        EvictFunc::new(move |reason| {
+            if reason == EvictReason::Expired {
+                second_flag.store(true, Ordering::Release);
+            }
+        }),
+        Duration::from_millis(70),
+    );
+
+    // Wait until the 70ms key is expired out of the cache (must finish well before 1s).
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while c.has(&(TOTAL + 1)) {
+        assert!(
+            Instant::now() < deadline,
+            "expected ticker thread to expire key TOTAL+1 without stalling on workers"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Wait briefly so all expired entries have been dispatched, then close()
+    // must wait for every in-flight worker callback to finish before returning.
+    thread::sleep(Duration::from_millis(150));
+    c.close();
+
+    assert_eq!(expired_count.load(Ordering::Acquire), TOTAL as i32);
+    assert!(second_fired.load(Ordering::Acquire));
 }

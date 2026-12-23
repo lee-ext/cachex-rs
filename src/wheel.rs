@@ -1,190 +1,477 @@
+use std::cmp::Reverse;
+use std::num::NonZeroU64;
+
+use crate::config::{SUB_TICK_MS, SUB_WHEEL_SLOTS};
+
 pub(crate) const SLOT_SHRINK_CAP_THRESHOLD: usize = 4096;
-pub(crate) const OVERFLOW_COMPACT_MIN_LEN: usize = 64;
+pub(crate) const SLICE_COMPACT_MIN_LEN: usize = 64;
+const PRE_SORT_WINDOW_TICKS: u64 = 10; // pre-sort overflow during idle ticks near revolution
+const PRE_SORT_COOLDOWN_TICKS: u64 = 30; // minimum ticks between idle overflow pre-sorts
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleTier {
+    Sub,
+    Wheel,
+    Overflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotOutcome {
+    /// Entry was already removed, overwritten (stale version), or never expires.
+    Stale,
+    /// Entry had `now >= expire_at` and was removed.
+    Expired,
+    /// Entry is still live (`expire_at > now`) and should promote into `sub_slots`.
+    Promote(u64),
+}
 
 pub(crate) struct WheelItem<K> {
     pub(crate) key: K,
     pub(crate) version: u64,
 }
 
-pub(crate) struct OverflowItem<K> {
+pub(crate) struct ExpireItem<K> {
     pub(crate) key: K,
     pub(crate) version: u64,
     pub(crate) expire_at: u64,
 }
 
-/// Single-layer time wheel with a lazily-sorted overflow buffer for a single shard.
-///
-/// Near-term expirations (within one full wheel revolution) live in O(1) wheel
-/// slots. Longer TTLs are appended to `overflow` in O(1) and lazily sorted in
-/// **descending** `expire_at` order on wheel revolution, popping promotable or
-/// expired items from the tail.
+/// 3-tier time wheel for a single shard with zero in-lock sorting on the
+/// sub-second and 1s hot paths:
+/// 1. `sub_slots`: 201 × 5ms sub-wheel slots covering `[0..1000ms]` with a
+///    256-bit occupancy bitset (`[u64; 4]`) for O(1) insert and O(1)
+///    `trailing_zeros` next-wakeup lookup (`<= 5ms` precision, zero sorting).
+/// 2. `slots`: fixed 1s floor-indexed wheel slots for medium-term TTLs (up to
+///    `wheel_size` seconds). On slot drain, live entries with remaining
+///    sub-second TTL promote directly into `sub_slots` in O(1).
+/// 3. `overflow`: entries beyond one wheel revolution (lazily sorted descending
+///    by `expire_at`; detached and pre-sorted completely outside the shard lock
+///    during idle ticks).
 pub(crate) struct TimeWheel<K> {
     pub(crate) slots: Vec<Vec<WheelItem<K>>>,
-    pub(crate) tick_ns: u64,
-    pub(crate) start_ns: u64,
+    pub(crate) sub_slots: Box<[Vec<WheelItem<K>>]>,
+    pub(crate) sub_mask: [u64; 4],
+    pub(crate) tick_ms: u64,
+    pub(crate) start_ms: u64,
     pub(crate) current_tick: u64,
-    pub(crate) overflow: Vec<OverflowItem<K>>,
-    pub(crate) sorted: bool,
+    pub(crate) overflow: Vec<ExpireItem<K>>,
+    pub(crate) overflow_sorted: bool,
+    pub(crate) last_overflow_sort_tick: u64,
+    /// Incremented on `reset` to invalidate any in-flight off-lock overflow sort.
+    pub(crate) epoch_gen: u64,
 }
 
 impl<K> TimeWheel<K> {
-    pub(crate) fn new(wheel_size: usize, tick_ns: u64, start_ns: u64) -> Self {
+    pub(crate) fn new(wheel_size: usize, tick_ms: u64, start_ms: u64) -> Self {
         let mut slots = Vec::with_capacity(wheel_size);
         for _ in 0..wheel_size {
             slots.push(Vec::new());
         }
+        let mut sub_slots = Vec::with_capacity(SUB_WHEEL_SLOTS);
+        for _ in 0..SUB_WHEEL_SLOTS {
+            sub_slots.push(Vec::new());
+        }
         Self {
             slots,
-            tick_ns: tick_ns.max(1),
-            start_ns,
+            sub_slots: sub_slots.into_boxed_slice(),
+            sub_mask: [0; 4],
+            tick_ms: tick_ms.max(1),
+            start_ms,
             current_tick: 0,
             overflow: Vec::new(),
-            sorted: true,
+            overflow_sorted: true,
+            last_overflow_sort_tick: 0,
+            epoch_gen: 0,
         }
     }
 
     #[inline]
-    pub(crate) fn target_tick(&self, expire_at: u64) -> u64 {
-        let diff = expire_at.saturating_sub(self.start_ns);
-        if diff == 0 {
+    pub(crate) fn base_ms(&self) -> u64 {
+        self.start_ms
+            .saturating_add(self.current_tick.saturating_mul(self.tick_ms))
+    }
+
+    #[inline]
+    pub(crate) fn bucket(&self, expire_at: u64) -> u64 {
+        expire_at.saturating_sub(self.start_ms) / self.tick_ms
+    }
+
+    #[inline]
+    pub(crate) fn sub_index(&self, expire_at: u64) -> usize {
+        let offset = expire_at.saturating_sub(self.base_ms());
+        if offset == 0 {
             return 0;
         }
-        diff.div_ceil(self.tick_ns)
+        (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
     }
 
     #[inline]
-    pub(crate) fn scheduled_tick(&self, expire_at: u64) -> (u64, bool) {
-        let mut t = self.target_tick(expire_at);
-        if t <= self.current_tick {
-            t = self.current_tick + 1;
+    pub(crate) fn sub_fire_ms(&self, sub_idx: usize) -> u64 {
+        self.base_ms()
+            .saturating_add((sub_idx as u64).saturating_mul(SUB_TICK_MS))
+    }
+
+    #[inline]
+    fn set_sub_bit(&mut self, idx: usize) {
+        self.sub_mask[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear_sub_bit(&mut self, idx: usize) {
+        self.sub_mask[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    #[inline]
+    pub(crate) fn has_sub_bit(&self, idx: usize) -> bool {
+        (self.sub_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    pub(crate) fn classify(&self, expire_at: u64) -> (u64, ScheduleTier) {
+        let b = self.bucket(expire_at);
+        if b <= self.current_tick {
+            return (b, ScheduleTier::Sub);
         }
-        let delta = t - self.current_tick;
+        let delta = b - self.current_tick;
         if delta <= self.slots.len() as u64 {
-            (t, true)
+            (b, ScheduleTier::Wheel)
         } else {
-            (t, false)
+            (b, ScheduleTier::Overflow)
         }
     }
 
-    /// Schedules `(key, version)` for expiration and returns `true` if placed
-    /// directly in a wheel slot, or `false` if appended to overflow.
-    pub(crate) fn add(&mut self, key: K, version: u64, expire_at: u64) -> bool {
-        let (t, in_wheel) = self.scheduled_tick(expire_at);
-        if in_wheel {
-            let idx = (t % self.slots.len() as u64) as usize;
-            self.slots[idx].push(WheelItem { key, version });
-            return true;
-        }
-        self.overflow.push(OverflowItem {
-            key,
-            version,
-            expire_at,
-        });
-        self.sorted = false;
-        false
-    }
-
-    pub(crate) fn advance<F>(&mut self, now: u64, mut on_expire: F)
-    where
-        F: FnMut(K, u64),
-    {
-        if now <= self.start_ns {
-            return;
-        }
-        let now_tick = (now - self.start_ns) / self.tick_ns;
-        if now_tick <= self.current_tick {
-            return;
-        }
-        let n = self.slots.len() as u64;
-        if now_tick - self.current_tick >= n {
-            for idx in 0..self.slots.len() {
-                self.drain_slot(idx, &mut on_expire);
+    /// Inserts `(key, version, expire_at)` using a precomputed `(bucket, tier)`
+    /// from [`classify`](Self::classify), avoiding redundant division on the
+    /// write hot path. Returns `Some(sub_fire_ms)` when `tier == ScheduleTier::Sub`.
+    pub(crate) fn add_classified(
+        &mut self,
+        key: K,
+        version: u64,
+        expire_at: u64,
+        bucket: u64,
+        tier: ScheduleTier,
+    ) -> Option<NonZeroU64> {
+        match tier {
+            ScheduleTier::Sub => {
+                let sub_idx = self.sub_index(expire_at);
+                self.add_sub(sub_idx, key, version);
+                NonZeroU64::new(self.sub_fire_ms(sub_idx))
             }
-            self.current_tick = now_tick;
-            self.promote_overflow(now, &mut on_expire);
-            return;
-        }
-        while self.current_tick < now_tick {
-            self.current_tick += 1;
-            let idx = (self.current_tick % n) as usize;
-            self.drain_slot(idx, &mut on_expire);
-            if self.current_tick.is_multiple_of(n) {
-                self.promote_overflow(now, &mut on_expire);
+            ScheduleTier::Wheel => {
+                let idx = (bucket % self.slots.len() as u64) as usize;
+                self.slots[idx].push(WheelItem { key, version });
+                None
+            }
+            ScheduleTier::Overflow => {
+                self.overflow.push(ExpireItem {
+                    key,
+                    version,
+                    expire_at,
+                });
+                self.overflow_sorted = false;
+                None
             }
         }
     }
 
-    fn drain_slot<F>(&mut self, idx: usize, on_expire: &mut F)
+    #[inline]
+    fn add_sub(&mut self, sub_idx: usize, key: K, version: u64) {
+        self.sub_slots[sub_idx].push(WheelItem { key, version });
+        self.set_sub_bit(sub_idx);
+    }
+
+    /// Returns the earliest scheduled 5ms sub-slot fire timestamp in O(1)
+    /// using `trailing_zeros()`, or `0` if no sub-slots are occupied.
+    #[inline]
+    pub(crate) fn next_sub_expire_ms(&self) -> u64 {
+        for (word_idx, &word) in self.sub_mask.iter().enumerate() {
+            if word != 0 {
+                let sub_idx = (word_idx << 6) + word.trailing_zeros() as usize;
+                return self.sub_fire_ms(sub_idx);
+            }
+        }
+        0
+    }
+
+    /// Drains all occupied sub-slots with index `<= max_sub` (inclusive) using
+    /// the bitset. Returns `true` if any live expiration occurred.
+    fn drain_sub_up_to<F>(&mut self, max_sub: usize, on_expire: &mut F) -> bool
     where
-        F: FnMut(K, u64),
+        F: FnMut(&K, u64) -> SlotOutcome,
     {
-        let slot = &mut self.slots[idx];
+        let max_sub = max_sub.min(SUB_WHEEL_SLOTS - 1);
+        let max_word = max_sub >> 6;
+        let mut did_work = false;
+
+        for word_idx in 0..=max_word {
+            let mut word = self.sub_mask[word_idx];
+            if word == 0 {
+                continue;
+            }
+            if word_idx == max_word {
+                let rem = max_sub & 63;
+                if rem < 63 {
+                    word &= (1u64 << (rem + 1)) - 1;
+                }
+            }
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let sub_idx = (word_idx << 6) + tz;
+                if self.drain_sub_slot(sub_idx, on_expire) {
+                    did_work = true;
+                }
+                word &= word - 1;
+            }
+        }
+        did_work
+    }
+
+    fn drain_sub_slot<F>(&mut self, sub_idx: usize, on_expire: &mut F) -> bool
+    where
+        F: FnMut(&K, u64) -> SlotOutcome,
+    {
+        self.clear_sub_bit(sub_idx);
+        let slot = &mut self.sub_slots[sub_idx];
         if slot.is_empty() {
-            return;
+            return false;
         }
+        let mut did_work = false;
         for item in slot.drain(..) {
-            on_expire(item.key, item.version);
+            if matches!(on_expire(&item.key, item.version), SlotOutcome::Expired) {
+                did_work = true;
+            }
         }
         if slot.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
             *slot = Vec::new();
         }
+        did_work
     }
 
-    fn promote_overflow<F>(&mut self, now: u64, on_expire: &mut F)
+    /// Drains all 5ms sub-slots due at or before `now`.
+    pub(crate) fn expire_sub<F>(&mut self, now: u64, mut on_expire: F) -> bool
     where
-        F: FnMut(K, u64),
+        F: FnMut(&K, u64) -> SlotOutcome,
     {
-        if self.overflow.is_empty() {
+        let base = self.base_ms();
+        if now < base {
+            return false;
+        }
+        let max_sub = ((now - base) / SUB_TICK_MS) as usize;
+        self.drain_sub_up_to(max_sub, &mut on_expire)
+    }
+
+    /// Advances the 1s wheel up to `now`:
+    /// 1. Drains all remaining sub-slots of the finishing 1s bucket (all `<= now`).
+    /// 2. Advances `current_tick` and drains each due 1s wheel slot; entries
+    ///    with remaining sub-second TTL promote directly into `sub_slots` in O(1).
+    /// 3. Promotes overflow on revolution boundaries.
+    /// 4. Drains any newly promoted sub-slots already due at `now`.
+    ///
+    /// Returns `true` if any live expiration or promotion occurred.
+    pub(crate) fn advance<F>(&mut self, now: u64, mut on_item: F) -> bool
+    where
+        F: FnMut(&K, u64) -> SlotOutcome,
+    {
+        if now <= self.start_ms {
+            return false;
+        }
+        let now_tick = (now - self.start_ms) / self.tick_ms;
+        if now_tick <= self.current_tick {
+            return self.expire_sub(now, on_item);
+        }
+
+        // Drain all remaining sub-slots from the finishing 1s bucket before shifting base_ms.
+        let mut did_work = self.drain_sub_up_to(SUB_WHEEL_SLOTS - 1, &mut on_item);
+
+        let n = self.slots.len() as u64;
+        if now_tick - self.current_tick >= n {
+            self.current_tick = now_tick;
+            for idx in 0..self.slots.len() {
+                if self.drain_slot(idx, &mut on_item) {
+                    did_work = true;
+                }
+            }
+            if self.promote_overflow(now, &mut on_item) {
+                did_work = true;
+            }
+        } else {
+            while self.current_tick < now_tick {
+                self.current_tick += 1;
+                let idx = (self.current_tick % n) as usize;
+                if self.drain_slot(idx, &mut on_item) {
+                    did_work = true;
+                }
+                if self.current_tick.is_multiple_of(n) && self.promote_overflow(now, &mut on_item) {
+                    did_work = true;
+                }
+            }
+        }
+
+        if self.expire_sub(now, on_item) {
+            did_work = true;
+        }
+        did_work
+    }
+
+    fn drain_slot<F>(&mut self, idx: usize, on_item: &mut F) -> bool
+    where
+        F: FnMut(&K, u64) -> SlotOutcome,
+    {
+        let base_ms = self.base_ms();
+        let slot = &mut self.slots[idx];
+        if slot.is_empty() {
+            return false;
+        }
+        let sub_slots = &mut self.sub_slots;
+        let sub_mask = &mut self.sub_mask;
+        let mut did_work = false;
+        for item in slot.drain(..) {
+            match on_item(&item.key, item.version) {
+                SlotOutcome::Stale => {}
+                SlotOutcome::Expired => did_work = true,
+                SlotOutcome::Promote(expire_at) => {
+                    let offset = expire_at.saturating_sub(base_ms);
+                    let sub_idx = if offset == 0 {
+                        0
+                    } else {
+                        (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
+                    };
+                    sub_slots[sub_idx].push(item);
+                    sub_mask[sub_idx >> 6] |= 1u64 << (sub_idx & 63);
+                    did_work = true;
+                }
+            }
+        }
+        if slot.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
+            *slot = Vec::new();
+        }
+        did_work
+    }
+
+    /// Reports whether an idle wheel tick should detach and pre-sort `overflow`
+    /// outside the shard lock.
+    pub(crate) fn should_pre_sort_overflow(&self) -> bool {
+        if self.overflow_sorted || self.overflow.is_empty() {
+            return false;
+        }
+        let n = self.slots.len() as u64;
+        let ticks_until_rev = n - (self.current_tick % n);
+        ticks_until_rev <= PRE_SORT_WINDOW_TICKS
+            || self.current_tick.saturating_sub(self.last_overflow_sort_tick)
+                >= PRE_SORT_COOLDOWN_TICKS
+    }
+
+    /// Detaches `overflow` so the caller can sort it completely outside the
+    /// shard lock without blocking concurrent `get` / `set` operations.
+    pub(crate) fn take_overflow_for_sort(&mut self) -> (Vec<ExpireItem<K>>, u64) {
+        let batch = std::mem::take(&mut self.overflow);
+        self.overflow_sorted = true;
+        self.last_overflow_sort_tick = self.current_tick;
+        (batch, self.epoch_gen)
+    }
+
+    /// Re-attaches an off-lock sorted overflow batch. If `reset` occurred while
+    /// sorting (`epoch_gen` changed), the stale batch is discarded.
+    pub(crate) fn return_sorted_overflow(
+        &mut self,
+        mut sorted_batch: Vec<ExpireItem<K>>,
+        epoch_gen: u64,
+    ) {
+        if self.epoch_gen != epoch_gen {
             return;
         }
-        if !self.sorted {
-            // Descending by expire_at so earliest expirations sit at the tail.
-            self.overflow
-                .sort_unstable_by_key(|a| std::cmp::Reverse(a.expire_at));
-            self.sorted = true;
+        if self.overflow.is_empty() {
+            self.overflow = sorted_batch;
+            self.overflow_sorted = true;
+            return;
+        }
+        // Concurrent inserts appended new entries while sorting; preserve the
+        // sorted prefix so subsequent sorts finish quickly.
+        sorted_batch.append(&mut self.overflow);
+        self.overflow = sorted_batch;
+        self.overflow_sorted = false;
+    }
+
+    fn sort_overflow(&mut self) {
+        sort_expire_items_desc(&mut self.overflow);
+        self.overflow_sorted = true;
+        self.last_overflow_sort_tick = self.current_tick;
+    }
+
+    fn promote_overflow<F>(&mut self, now: u64, on_item: &mut F) -> bool
+    where
+        F: FnMut(&K, u64) -> SlotOutcome,
+    {
+        if self.overflow.is_empty() {
+            return false;
+        }
+        if !self.overflow_sorted {
+            self.sort_overflow();
         }
 
         let n = self.slots.len() as u64;
-        let window_ticks = self.current_tick.saturating_add(n);
+        // Promote items with bucket <= current_tick + n,
+        // i.e., expire_at < start_ms + (current_tick + n + 1) * tick_ms.
         let window_end = self
-            .start_ns
-            .saturating_add(window_ticks.saturating_mul(self.tick_ns));
+            .current_tick
+            .checked_add(n)
+            .and_then(|v| v.checked_add(1))
+            .and_then(|ticks| ticks.checked_mul(self.tick_ms))
+            .and_then(|span| self.start_ms.checked_add(span))
+            .map_or(u64::MAX, |end| end - 1);
 
-        // Binary search for the first index where expire_at <= window_end.
         let cut = self
             .overflow
             .partition_point(|item| item.expire_at > window_end);
         if cut == self.overflow.len() {
-            return;
+            return false;
         }
 
-        let start_ns = self.start_ns;
-        let tick_ns = self.tick_ns;
+        let start_ms = self.start_ms;
+        let tick_ms = self.tick_ms;
         let current_tick = self.current_tick;
+        let base_ms = self.base_ms();
         let slots = &mut self.slots;
+        let sub_slots = &mut self.sub_slots;
+        let sub_mask = &mut self.sub_mask;
+        let mut did_work = false;
 
         for item in self.overflow.drain(cut..) {
             if item.expire_at <= now {
-                on_expire(item.key, item.version);
+                if matches!(on_item(&item.key, item.version), SlotOutcome::Expired) {
+                    did_work = true;
+                }
                 continue;
             }
-            let diff = item.expire_at.saturating_sub(start_ns);
-            let mut t = if diff == 0 { 0 } else { diff.div_ceil(tick_ns) };
-            if t <= current_tick {
-                t = current_tick + 1;
+            let b = item.expire_at.saturating_sub(start_ms) / tick_ms;
+            if b <= current_tick {
+                let offset = item.expire_at.saturating_sub(base_ms);
+                let sub_idx = if offset == 0 {
+                    0
+                } else {
+                    (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
+                };
+                sub_slots[sub_idx].push(WheelItem {
+                    key: item.key,
+                    version: item.version,
+                });
+                sub_mask[sub_idx >> 6] |= 1u64 << (sub_idx & 63);
+                did_work = true;
+                continue;
             }
-            let idx = (t % n) as usize;
+            let idx = (b % n) as usize;
             slots[idx].push(WheelItem {
                 key: item.key,
                 version: item.version,
             });
+            did_work = true;
         }
 
         self.shrink_overflow_if_empty();
+        did_work
     }
 
-    /// Drops zombie entries (overwritten or deleted keys) from the overflow
-    /// buffer while preserving its sorted state.
+    /// Drops zombie entries from `overflow` while preserving its sorted state.
     pub(crate) fn compact_overflow<F>(&mut self, mut is_live: F)
     where
         F: FnMut(&K, u64) -> bool,
@@ -209,12 +496,35 @@ impl<K> TimeWheel<K> {
                 }
             }
         }
+        for word_idx in 0..self.sub_mask.len() {
+            let mut word = self.sub_mask[word_idx];
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                let sub_idx = (word_idx << 6) + tz;
+                let slot = &mut self.sub_slots[sub_idx];
+                slot.clear();
+                if slot.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
+                    *slot = Vec::new();
+                }
+                word &= word - 1;
+            }
+            self.sub_mask[word_idx] = 0;
+        }
+
         if !self.overflow.is_empty() {
             self.overflow.clear();
         }
         self.shrink_overflow_if_empty();
-        self.sorted = true;
-        self.start_ns = now;
+        self.overflow_sorted = true;
+        self.start_ms = now;
         self.current_tick = 0;
+        self.last_overflow_sort_tick = 0;
+        self.epoch_gen = self.epoch_gen.wrapping_add(1);
     }
+}
+
+/// Sorts `ExpireItem` slices in descending `expire_at` order so the earliest
+/// expirations sit at the tail for O(1) popping.
+pub(crate) fn sort_expire_items_desc<K>(items: &mut [ExpireItem<K>]) {
+    items.sort_unstable_by_key(|item| Reverse(item.expire_at));
 }

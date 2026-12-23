@@ -39,9 +39,15 @@ impl fmt::Display for EvictReason {
 /// delayed actions when an entry leaves an [`EvictCache`](crate::EvictCache).
 ///
 /// `on_evict` is always invoked **outside** shard locks (safe to call back into
-/// `EvictCache`) and is guaranteed to run at most once per stored entry. Keep
-/// `on_evict` lightweight and non-blocking; offload slow I/O to a worker pool or
-/// async channel.
+/// `EvictCache`) and is guaranteed to run at most once per stored entry.
+///
+/// # Warning
+/// Do **not** perform synchronous slow or blocking operations (network I/O,
+/// RPC calls, database writes, disk flushes) inside `on_evict`, as they will
+/// stall the caller or delay the `<= 5ms` expiration scheduler. Offload slow
+/// work to an async channel / worker thread, or configure
+/// [`CacheBuilder::evict_workers`](crate::CacheBuilder::evict_workers) for
+/// burst expirations.
 pub trait Evictable {
     /// Called when the entry is evicted from the cache.
     fn on_evict(self, reason: EvictReason);
@@ -87,6 +93,10 @@ impl<V: Evictable> EvictPolicy<V> for CallEvictable {
 
 /// Adapts a closure (`FnOnce(EvictReason) + Send + 'static`) to [`Evictable`],
 /// allowing `EvictCache<K, EvictFunc>` to serve as a keyed delayed-task wheel.
+///
+/// Avoid synchronous slow or blocking work inside the closure; push slow work
+/// to an async queue or configure
+/// [`CacheBuilder::evict_workers`](crate::CacheBuilder::evict_workers).
 pub struct EvictFunc(Box<dyn FnOnce(EvictReason) + Send + 'static>);
 
 // SAFETY: `EvictFunc` never exposes a shared reference (`&F`) to the underlying

@@ -9,8 +9,11 @@ pub const NO_TTL: Expiry = Expiry::Never;
 
 pub(crate) const DEFAULT_SHARDS: usize = 32;
 pub(crate) const MAX_SHARDS: usize = 1024;
-pub(crate) const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const DEFAULT_WHEEL_SIZE: usize = 3600;
+pub(crate) const DEFAULT_WHEEL_SIZE: usize = 3600; // 3600 x 1s = 1 hour near-term wheel window
+pub(crate) const FIXED_TICK_MS: u64 = 1000; // fixed 1s time-wheel tick interval
+pub(crate) const SUB_TICK_MS: u64 = 5; // 5ms sub-wheel granularity (<= 5ms precision)
+pub(crate) const SUB_WHEEL_SLOTS: usize = (FIXED_TICK_MS / SUB_TICK_MS) as usize + 1; // 201 slots covering [0..1000ms]
+pub(crate) const EVICT_WORKER_CHUNK_SIZE: usize = 128; // max items per batch sent to an eviction worker
 
 /// Expiration policy for a cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,34 +42,24 @@ impl From<Duration> for Expiry {
     }
 }
 
-impl From<Option<Duration>> for Expiry {
-    #[inline]
-    fn from(opt: Option<Duration>) -> Self {
-        match opt {
-            Some(d) => Expiry::After(d),
-            None => Expiry::Never,
-        }
-    }
-}
-
-/// Configuration for building a [`Cache`](crate::Cache).
+/// Configuration for building a [`Cache`](crate::Cache) or [`EvictCache`](crate::EvictCache).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Config {
     pub(crate) shards: usize,
-    pub(crate) tick_interval: Duration,
     pub(crate) wheel_size: usize,
     pub(crate) max_entries: usize,
     pub(crate) default_ttl: Option<Expiry>,
+    pub(crate) evict_workers: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             shards: DEFAULT_SHARDS,
-            tick_interval: DEFAULT_TICK_INTERVAL,
             wheel_size: DEFAULT_WHEEL_SIZE,
             max_entries: 0,
             default_ttl: None,
+            evict_workers: 0,
         }
     }
 }
@@ -74,9 +67,6 @@ impl Default for Config {
 impl Config {
     pub(crate) fn normalize(mut self) -> Self {
         self.shards = normalize_shards(self.shards);
-        if self.tick_interval.is_zero() {
-            self.tick_interval = DEFAULT_TICK_INTERVAL;
-        }
         if self.wheel_size == 0 {
             self.wheel_size = DEFAULT_WHEEL_SIZE;
         }

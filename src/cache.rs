@@ -1,14 +1,17 @@
 use std::borrow::Borrow;
+use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::config::{Config, Expiry};
+use crate::config::{Config, EVICT_WORKER_CHUNK_SIZE, Expiry, FIXED_TICK_MS};
 use crate::evict::{CallEvictable, EvictPolicy, EvictReason, EvictedEntry, NoEvict};
 use crate::shard::{Clock, Shard};
+use crate::wheel::SLOT_SHRINK_CAP_THRESHOLD;
 
 /// A [`Cache`] whose values implement [`Evictable`](crate::Evictable).
 ///
@@ -34,10 +37,10 @@ impl<K, V, P: Default> Default for CacheBuilder<K, V, P> {
 impl<K, V, P> CacheBuilder<K, V, P> {
     /// Creates a new builder with default settings:
     /// - `shards`: 32
-    /// - `tick_interval`: 1s
-    /// - `wheel_size`: 3600 (1 hour at 1s tick)
+    /// - `wheel_size`: 3600 (1 hour at fixed 1s tick, paired with a 5ms bitset sub-wheel)
     /// - `max_entries`: 0 (unbounded)
     /// - `default_ttl`: none
+    /// - `evict_workers`: 0 (synchronous lock-free eviction callbacks)
     pub fn new() -> Self
     where
         P: Default,
@@ -58,16 +61,10 @@ impl<K, V, P> CacheBuilder<K, V, P> {
         self
     }
 
-    /// Sets the time wheel tick granularity. Default is `1s`.
-    pub fn tick_interval(mut self, d: Duration) -> Self {
-        self.cfg.tick_interval = d;
-        self
-    }
-
-    /// Sets the number of slots in each shard's single-layer time wheel.
+    /// Sets the number of 1-second slots in each shard's time wheel.
     ///
-    /// Entries with TTL beyond `wheel_size * tick_interval` are stored in the
-    /// overflow lazily-sorted buffer. Default is `3600` (1 hour at 1s tick).
+    /// Entries expiring beyond `wheel_size` seconds are stored in the overflow
+    /// lazily-sorted buffer (pre-sorted off-lock during idle ticks). Default is `3600` (1 hour).
     pub fn wheel_size(mut self, slots: usize) -> Self {
         self.cfg.wheel_size = slots;
         self
@@ -93,7 +90,20 @@ impl<K, V, P> CacheBuilder<K, V, P> {
         self
     }
 
-    /// Builds and starts the [`Cache`] with its single background expiration thread.
+    /// Configures a bounded pool of `n` background worker threads to execute
+    /// [`EvictCache`] expiration callbacks concurrently in batches (ignored by
+    /// plain [`Cache`]). Default is `0`, which executes `on_evict` synchronously
+    /// outside shard locks on the expiration thread.
+    ///
+    /// Enable this option when large batches of entries may expire simultaneously
+    /// so callbacks do not stall the `<= 5ms` expiration scheduler.
+    pub fn evict_workers(mut self, n: usize) -> Self {
+        self.cfg.evict_workers = n;
+        self
+    }
+
+    /// Builds and starts the [`Cache`] with its single adaptive background
+    /// expiration thread (and optional eviction worker pool).
     pub fn build(self) -> Cache<K, V, P>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
@@ -114,28 +124,102 @@ impl<K, V, P> CacheBuilder<K, V, P> {
     }
 }
 
+struct WakeState {
+    stop: bool,
+    woken: bool,
+}
+
+struct EvictQueueState<V> {
+    batches: VecDeque<Vec<EvictedEntry<V>>>,
+    closed: bool,
+}
+
+struct EvictPool<V> {
+    cap: usize,
+    state: Mutex<EvictQueueState<V>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl<V> EvictPool<V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            state: Mutex::new(EvictQueueState {
+                batches: VecDeque::with_capacity(cap.min(64)),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn send(&self, batch: Vec<EvictedEntry<V>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.batches.len() >= self.cap && !state.closed {
+            state = self
+                .not_full
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if state.closed {
+            return;
+        }
+        state.batches.push_back(batch);
+        self.not_empty.notify_one();
+    }
+
+    fn recv(&self) -> Option<Vec<EvictedEntry<V>>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(batch) = state.batches.pop_front() {
+                self.not_full.notify_one();
+                return Some(batch);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .not_empty
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
 pub(crate) struct CacheInner<K, V, P> {
     hasher: RandomState,
     pub(crate) shards: Box<[Shard<K, V, P>]>,
     mask: u64,
-    clock: Clock,
+    pub(crate) clock: Clock,
     default_ttl: Option<Expiry>,
+    policy: P,
+    next_wakeup_ms: AtomicU64,
+    evict_pool: Option<Arc<EvictPool<V>>>,
     closed: AtomicBool,
-    stop_lock: Mutex<bool>,
-    stop_cvar: Condvar,
+    wake_lock: Mutex<WakeState>,
+    wake_cvar: Condvar,
 }
 
 /// A concurrent, sharded in-memory TTL cache and keyed delayed-task wheel.
 ///
-/// Backed by per-shard `std::sync::RwLock`, a single-layer time wheel, and a
-/// lazily-sorted overflow buffer driven by a single background OS thread.
+/// Backed by per-shard `std::sync::RwLock`, a fixed 1-second time wheel paired
+/// with a 5ms bitset sub-wheel (`<= 5ms` precision, zero in-lock sorting), and
+/// an off-lock pre-sorted overflow buffer driven by a single background OS thread.
 ///
 /// Plain `Cache<K, V>` uses [`NoEvict`] (zero-sized) and incurs zero eviction
 /// hook overhead. For values that implement [`Evictable`](crate::Evictable) and
 /// require cleanup callbacks, use [`EvictCache<K, V>`].
 ///
-/// Dropping `Cache` automatically calls [`close`](Self::close) to stop the
-/// background thread and drain entries.
+/// Dropping `Cache` automatically calls [`close`](Self::close) to stop
+/// background threads and drain entries.
 pub struct Cache<K, V, P = NoEvict>
 where
     K: Eq + Hash + Clone,
@@ -144,6 +228,7 @@ where
     pub(crate) inner: Arc<CacheInner<K, V, P>>,
     close_once: Once,
     ticker_handle: Mutex<Option<JoinHandle<()>>>,
+    worker_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl<K, V, P> Default for Cache<K, V, P>
@@ -198,23 +283,52 @@ where
             ));
         }
 
+        let mut worker_handles = Vec::new();
+        let evict_pool = if P::ENABLED && cfg.evict_workers > 0 {
+            let cap = (cfg.evict_workers * 4).max(64);
+            let pool = Arc::new(EvictPool::new(cap));
+            for i in 0..cfg.evict_workers {
+                let worker_pool = Arc::clone(&pool);
+                let worker_policy = policy.clone();
+                let h = thread::Builder::new()
+                    .name(format!("cachex-evict-{i}"))
+                    .spawn(move || {
+                        while let Some(batch) = worker_pool.recv() {
+                            for item in batch {
+                                worker_policy.on_evict(item.value, item.reason);
+                            }
+                        }
+                    })
+                    .expect("cachex: failed to spawn eviction worker thread");
+                worker_handles.push(h);
+            }
+            Some(pool)
+        } else {
+            None
+        };
+
         let inner = Arc::new(CacheInner {
             hasher: RandomState::new(),
             shards: shards.into_boxed_slice(),
             mask: (cfg.shards - 1) as u64,
             clock,
             default_ttl: cfg.default_ttl,
+            policy,
+            next_wakeup_ms: AtomicU64::new(0),
+            evict_pool,
             closed: AtomicBool::new(false),
-            stop_lock: Mutex::new(false),
-            stop_cvar: Condvar::new(),
+            wake_lock: Mutex::new(WakeState {
+                stop: false,
+                woken: false,
+            }),
+            wake_cvar: Condvar::new(),
         });
 
         let handle = if spawn_ticker {
             let bg = Arc::clone(&inner);
-            let tick_interval = cfg.tick_interval;
             let h = thread::Builder::new()
                 .name("cachex-ticker".into())
-                .spawn(move || tick_loop(bg, tick_interval))
+                .spawn(move || tick_loop(bg))
                 .expect("cachex: failed to spawn background ticker thread");
             Some(h)
         } else {
@@ -225,6 +339,7 @@ where
             inner,
             close_once: Once::new(),
             ticker_handle: Mutex::new(handle),
+            worker_handles: Mutex::new(worker_handles),
         }
     }
 
@@ -236,6 +351,25 @@ where
     {
         let h = self.inner.hasher.hash_one(key);
         &self.inner.shards[(h & self.inner.mask) as usize]
+    }
+
+    #[inline]
+    fn notify_early(&self, fire_ms: NonZeroU64) {
+        // SeqCst load pairs with `tick_loop`'s SeqCst store to `next_wakeup_ms`
+        // (Dekker protocol) so no concurrent sub-second write can miss a wakeup.
+        let next = self.inner.next_wakeup_ms.load(Ordering::SeqCst);
+        if next > 0 && fire_ms.get() >= next {
+            return;
+        }
+        let mut wake = self
+            .inner
+            .wake_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !wake.woken {
+            wake.woken = true;
+            self.inner.wake_cvar.notify_one();
+        }
     }
 
     #[inline]
@@ -264,7 +398,9 @@ where
             return;
         }
         let shard = self.shard_for(&key);
-        shard.set(key, value, ttl.into());
+        if let Some(early) = shard.set(key, value, ttl.into()) {
+            self.notify_early(early);
+        }
     }
 
     /// Stores `key` with `value` using the default TTL only if `key` is not
@@ -287,7 +423,11 @@ where
             return false;
         }
         let shard = self.shard_for(&key);
-        shard.set_nx(key, value, ttl.into())
+        let (stored, early) = shard.set_nx(key, value, ttl.into());
+        if let Some(fire) = early {
+            self.notify_early(fire);
+        }
+        stored
     }
 
     /// Renews the expiration of an existing live `key` using the default TTL
@@ -317,7 +457,11 @@ where
         if self.inner.closed.load(Ordering::Acquire) {
             return false;
         }
-        self.shard_for(key).touch(key, ttl.into())
+        let (ok, early) = self.shard_for(key).touch(key, ttl.into());
+        if let Some(fire) = early {
+            self.notify_early(fire);
+        }
+        ok
     }
 
     /// Retrieves a cloned value for `key`, or `None` if absent, expired, or closed.
@@ -442,8 +586,8 @@ where
         }
     }
 
-    /// Stops the background expiration thread, clears all shards, and waits for
-    /// cleanup to complete.
+    /// Stops the background expiration thread, waits for any in-flight eviction
+    /// workers to complete, and clears all shards.
     ///
     /// On [`EvictCache`], remaining entries are drained and notified with
     /// [`EvictReason::Closed`] (or [`EvictReason::Expired`] if already past their TTL).
@@ -452,13 +596,13 @@ where
         self.close_once.call_once(|| {
             self.inner.closed.store(true, Ordering::Release);
             {
-                let mut stop = self
+                let mut wake = self
                     .inner
-                    .stop_lock
+                    .wake_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *stop = true;
-                self.inner.stop_cvar.notify_all();
+                wake.stop = true;
+                self.inner.wake_cvar.notify_all();
             }
             if let Some(handle) = self
                 .ticker_handle
@@ -468,19 +612,22 @@ where
             {
                 let _ = handle.join();
             }
+            if let Some(pool) = &self.inner.evict_pool {
+                pool.close();
+            }
+            let workers: Vec<JoinHandle<()>> = std::mem::take(
+                &mut *self
+                    .worker_handles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for h in workers {
+                let _ = h.join();
+            }
             for shard in self.inner.shards.iter() {
                 shard.close();
             }
         });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tick_now(&self) {
-        let now = self.inner.clock.now_ns();
-        let mut evict_buf = Vec::new();
-        for shard in self.inner.shards.iter() {
-            shard.on_tick(now, &mut evict_buf);
-        }
     }
 }
 
@@ -531,48 +678,151 @@ where
     }
 }
 
-fn tick_loop<K, V, P>(inner: Arc<CacheInner<K, V, P>>, tick_interval: Duration)
+fn dispatch_evicted<K, V, P>(inner: &CacheInner<K, V, P>, buf: &mut Vec<EvictedEntry<V>>)
+where
+    P: EvictPolicy<V>,
+{
+    if !P::ENABLED || buf.is_empty() {
+        return;
+    }
+    if let Some(pool) = &inner.evict_pool {
+        if buf.len() <= EVICT_WORKER_CHUNK_SIZE {
+            pool.send(std::mem::take(buf));
+        } else {
+            while !buf.is_empty() {
+                let chunk_len = buf.len().min(EVICT_WORKER_CHUNK_SIZE);
+                let chunk: Vec<EvictedEntry<V>> = buf.drain(..chunk_len).collect();
+                pool.send(chunk);
+            }
+        }
+    } else {
+        for item in buf.drain(..) {
+            inner.policy.on_evict(item.value, item.reason);
+        }
+    }
+    if buf.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
+        *buf = Vec::new();
+    }
+}
+
+/// Adaptive scheduling state shared between the live background ticker thread
+/// and deterministic mock-clock unit tests.
+pub(crate) struct AdaptiveScheduler {
+    next_wheel_ms: u64,
+}
+
+impl AdaptiveScheduler {
+    pub(crate) fn new(start_ms: NonZeroU64) -> Self {
+        Self {
+            next_wheel_ms: start_ms.get().saturating_add(FIXED_TICK_MS),
+        }
+    }
+
+    /// Runs one adaptive tick at `now` and returns the next target wakeup timestamp (ms).
+    /// Returns `None` if the cache was closed.
+    pub(crate) fn step<K, V, P>(
+        &mut self,
+        inner: &CacheInner<K, V, P>,
+        now: NonZeroU64,
+        evict_buf: &mut Vec<EvictedEntry<V>>,
+    ) -> Option<u64>
+    where
+        K: Eq + Hash + Clone,
+        P: EvictPolicy<V>,
+    {
+        let now_ms = now.get();
+        let wheel_due = now_ms >= self.next_wheel_ms;
+        if wheel_due {
+            let steps = (now_ms - self.next_wheel_ms) / FIXED_TICK_MS + 1;
+            self.next_wheel_ms = self
+                .next_wheel_ms
+                .saturating_add(steps.saturating_mul(FIXED_TICK_MS));
+        }
+
+        let mut dispatch = |buf: &mut Vec<EvictedEntry<V>>| dispatch_evicted(inner, buf);
+
+        let mut earliest = self.next_wheel_ms;
+        for shard in inner.shards.iter() {
+            if inner.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            if wheel_due {
+                shard.on_wheel_tick(now, evict_buf, &mut dispatch);
+            } else {
+                let ne = shard.next_early_ms.load(Ordering::Acquire);
+                if ne > 0 && ne <= now_ms {
+                    shard.on_early_tick(now, evict_buf, &mut dispatch);
+                }
+            }
+            let ne = shard.next_early_ms.load(Ordering::Acquire);
+            if ne > 0 && ne < earliest {
+                earliest = ne;
+            }
+        }
+
+        // Clear any stale `woken` flag BEFORE publishing `next_wakeup_ms` and
+        // running the Dekker re-scan so a concurrent writer firing afterwards
+        // sets `woken = true` and is guaranteed never to be missed.
+        {
+            let mut wake = inner.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if wake.stop {
+                return None;
+            }
+            wake.woken = false;
+        }
+
+        // Publish earliest wakeup target, then re-scan shards' `next_early_ms`
+        // (Dekker SeqCst store-load ordering) so concurrent writes never miss a wakeup.
+        inner.next_wakeup_ms.store(earliest, Ordering::SeqCst);
+        for shard in inner.shards.iter() {
+            let ne = shard.next_early_ms.load(Ordering::SeqCst);
+            if ne > 0 && ne < earliest {
+                earliest = ne;
+                inner.next_wakeup_ms.store(earliest, Ordering::SeqCst);
+            }
+        }
+
+        Some(earliest)
+    }
+}
+
+fn tick_loop<K, V, P>(inner: Arc<CacheInner<K, V, P>>)
 where
     K: Eq + Hash + Clone,
     P: EvictPolicy<V>,
 {
+    let mut scheduler = AdaptiveScheduler::new(inner.clock.now_ms());
     let mut evict_buf: Vec<EvictedEntry<V>> = Vec::new();
-    let mut next_tick = Instant::now() + tick_interval;
 
     loop {
-        let now_instant = Instant::now();
-        if let Some(wait) = next_tick.checked_duration_since(now_instant) {
-            let guard = inner.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                return;
-            }
-            let (guard, _) = inner
-                .stop_cvar
-                .wait_timeout(guard, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                return;
-            }
-        } else if inner.closed.load(Ordering::Acquire) {
+        let now = inner.clock.now_ms();
+        let Some(fire_ms) = scheduler.step(&inner, now, &mut evict_buf) else {
             return;
-        }
+        };
 
-        // Advance next_tick without drifting, and catch up if delayed.
-        let now_instant = Instant::now();
-        while next_tick <= now_instant {
-            next_tick += tick_interval;
-        }
-
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-
-        let now_ns = inner.clock.now_ns();
-        for shard in inner.shards.iter() {
+        let delay_ms = fire_ms.saturating_sub(inner.clock.now_ms().get());
+        if delay_ms == 0 {
             if inner.closed.load(Ordering::Acquire) {
                 return;
             }
-            shard.on_tick(now_ns, &mut evict_buf);
+            continue;
         }
+
+        let mut wake = inner.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if wake.stop {
+            return;
+        }
+        if wake.woken {
+            wake.woken = false;
+            continue;
+        }
+        let (mut wake, _) = inner
+            .wake_cvar
+            .wait_timeout(wake, Duration::from_millis(delay_ms))
+            .unwrap_or_else(|e| e.into_inner());
+        if wake.stop {
+            return;
+        }
+        wake.woken = false;
     }
 }
