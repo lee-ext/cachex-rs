@@ -584,7 +584,7 @@ fn test_evictable_reentrant_no_deadlock() {
             // Re-enter Cache methods from inside on_evict; must never deadlock.
             let _ = c2.len();
             let _ = c2.has("other");
-            c2.set_with_ttl("reborn".into(), EvictFunc::noop(), Duration::from_secs(60));
+            c2.set_with_ttl("reborn".into(), EvictFunc::new(|_| {}), Duration::from_secs(60));
         }),
         Duration::from_secs(2),
     );
@@ -612,7 +612,6 @@ fn test_evict_func_with_mpsc_sender() {
             let _ = tx.send(reason);
         }),
     );
-    c.set("noop".into(), EvictFunc::noop());
 
     advance_and_tick(&c, &ns, Duration::from_secs(3));
     assert_eq!(rx.try_recv(), Ok(EvictReason::Expired));

@@ -87,7 +87,7 @@ impl<V: Evictable> EvictPolicy<V> for CallEvictable {
 
 /// Adapts a closure (`FnOnce(EvictReason) + Send + 'static`) to [`Evictable`],
 /// allowing `EvictCache<K, EvictFunc>` to serve as a keyed delayed-task wheel.
-pub struct EvictFunc(Option<Box<dyn FnOnce(EvictReason) + Send + 'static>>);
+pub struct EvictFunc(Box<dyn FnOnce(EvictReason) + Send + 'static>);
 
 // SAFETY: `EvictFunc` never exposes a shared reference (`&F`) to the underlying
 // closure; it is only invoked or dropped with exclusive ownership (`self` / `&mut self`).
@@ -101,18 +101,7 @@ impl EvictFunc {
     where
         F: FnOnce(EvictReason) + Send + 'static,
     {
-        Self(Some(Box::new(f)))
-    }
-
-    /// Creates a no-op `EvictFunc` that does nothing on eviction.
-    pub fn noop() -> Self {
-        Self(None)
-    }
-}
-
-impl Default for EvictFunc {
-    fn default() -> Self {
-        Self::noop()
+        Self(Box::new(f))
     }
 }
 
@@ -127,17 +116,13 @@ where
 
 impl Evictable for EvictFunc {
     fn on_evict(self, reason: EvictReason) {
-        if let Some(f) = self.0 {
-            f(reason);
-        }
+        (self.0)(reason);
     }
 }
 
 impl fmt::Debug for EvictFunc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EvictFunc")
-            .field("active", &self.0.is_some())
-            .finish()
+        f.write_str("EvictFunc(..)")
     }
 }
 
