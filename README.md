@@ -13,16 +13,16 @@
 
 ## Design
 
-- **Sharded `std::sync::RwLock` + 128B Cache-Line Alignment**: Keys are partitioned across power-of-two shards using `std::hash::RandomState`, with `#[repr(align(128))]` per shard to prevent false sharing on both x86-64 (64B) and Apple Silicon (128B) cache lines. Reads take only a shared read lock; `get_with` supports zero-copy reads without requiring `V: Clone`.
-- **Single Adaptive Expiration Driver (Zero Tick Configuration, `<= 5ms` Precision)**: Only one lightweight background thread drives all shards on a fixed 1-second wheel tick (`1000ms`), waking early on the exact occupied 5ms sub-wheel slot (`u64::trailing_zeros` in O(1) + Dekker `SeqCst` wakeup protocol) so callers never configure a scan interval while keeping expiration error within `<= 5ms`.
-- **Zero In-Lock Sorting (3-Tier Architecture)**:
-  - **5ms `sub_slots` bitset wheel (`[0, 1s)`)**: 201 × 5ms slots + `[u64; 4]` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup, and **zero sorting** under sub-second bursts.
-  - **Fixed 1s `slots` (`[1s, 1h)`)**: Medium-term TTLs land directly in O(1) floor-indexed wheel slots. Same-bucket overwrites reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `sub_slots` in O(1) when their 1s slot arrives.
+- **Sharded `std::sync::RwLock` + 128B Cache-Line Isolation**: Keys are partitioned across power-of-two shards using `std::hash::RandomState`, with `#[repr(align(128))]` on both each `Shard` and the scheduler wakeup state in `CacheInner` to prevent false sharing on 64B (x86-64) and 128B (Apple Silicon) cache lines. Reads take only a shared read lock; `get_with` supports zero-copy reads without requiring `V: Clone`.
+- **Single Adaptive Expiration Driver (Zero Tick Configuration)**: One lightweight background thread drives all shards on a fixed 1-second wheel tick (`1000ms`), skipping write locks on `NO_TTL`-only shards and waking early on the exact occupied 5ms sub-wheel slot (`u64::trailing_zeros` in O(1) + Dekker `SeqCst` wakeup protocol). Actual callback latency depends on OS scheduling, lock contention, and callback load.
+- **Zero In-Lock Sorting (3-Tier Lazy Architecture)**:
+  - **5ms `sub_slots` bitset wheel (`[0, 1s)`)**: Lazily allocated 201 × 5ms slots + `[u64; 4]` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup, small buffer reuse, and **zero sorting** under sub-second bursts.
+  - **Fixed 1s `slots` (`[1s, 1h)`)**: Lazily allocated O(1) floor-indexed wheel slots that release each drained slot's `Vec` buffer immediately (and free the slot array on `clear()` / `close()`). Same-bucket overwrites reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `sub_slots` in O(1).
   - **Off-lock pre-sorted `overflow` (`> 1h`)**: Long TTLs append in O(1) and are detached during idle ticks, **sorted completely outside the shard lock** (zero read/write lock contention), and merged back before wheel revolution with `epoch_gen` staleness protection.
   - Versioned entries (`version: u64`) avoid O(N) removal scans, with automatic zombie compaction and lazy expiration on read.
-- **Monotonic Clock**: Expiration timestamps are stored as `Option<NonZeroU64>` millisecond offsets from `Instant::now()` (8 bytes via niche optimization, `None` for `NO_TTL`), immune to wall-clock / NTP jumps.
-- **Optional Bounded Capacity**: `.max_entries(n)` uses 5-key sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Unified Resource Cleanup (`.on_evict`) & `take`**: Register a single `.on_evict(|key, value, reason| ...)` callback on `CacheBuilder` to receive owned `(K, V, EvictReason)` outside shard locks (exactly once per entry, with an optional bounded batch worker pool via `.evict_workers(n)`). Use `take(&key)` to atomically remove and reclaim ownership without triggering `on_evict`. Plain caches without `.on_evict` skip all eviction tracking.
+- **Monotonic Clock**: Expiration timestamps are stored as `Option<NonZeroU64>` millisecond offsets from `Instant::now()` (8 bytes via niche optimization, `None` for `NO_TTL`), immune to wall-clock / NTP jumps. Timed writes and renewals read the clock under the shard write lock so lock-wait time does not consume short TTLs, while `NO_TTL` writes defer clock reads unless needed. `take` and `delete` check deadlines before any overflow compaction.
+- **Optional Bounded Capacity**: `.max_entries(n)` gives each shard a quota of `ceil(n / shards)` and inspects the first five entries in map iteration order (expired first, then earliest-expiring, then oldest version) with zero extra memory overhead.
+- **Unified Resource Cleanup (`.on_evict`), Off-Lock `Drop`, & `take`**: Register a single `.on_evict(|key, value, reason| ...)` callback on `CacheBuilder` to receive owned `(K, V, EvictReason)` outside shard locks (at most once per entry, with an optional bounded batch worker pool via `.evict_workers(n)`—a full queue backpressures the scheduler and workers may complete callbacks out of order). Under unwinding builds, timer and `close()` / `Drop` callbacks isolate panics per entry while ordinary mutations propagate panics. Even without `on_evict`, values requiring destruction (`needs_drop::<V>()`) are dropped outside shard locks. Use `take(&key)` to atomically remove and reclaim ownership without triggering `on_evict`.
 
 ## Quick Start
 
@@ -84,7 +84,7 @@ tasks.touch_with_ttl("ack:msg-1001", Duration::from_secs(10));
 tasks.take("ack:msg-1001");
 ```
 
-> **Warning**: Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `on_evict` — push slow work to an async queue / worker thread, and enable `.evict_workers(n)` when thousands of tasks may expire simultaneously.
+> **Warning**: Keep `on_evict` short and **never call `close()` on the same `Cache` from inside `on_evict`**. Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `on_evict` — push slow work to an async queue / worker thread, and enable `.evict_workers(n)` when thousands of tasks may expire simultaneously.
 
 ## Running Tests & Benchmarks
 

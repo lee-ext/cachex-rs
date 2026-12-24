@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cache::{AdaptiveScheduler, CacheInner, WakeupState};
-use crate::config::{Config, FIXED_TICK_MS};
+use crate::config::{Config, EVICT_WORKER_CHUNK_SIZE, FIXED_TICK_MS};
 use crate::shard::{Clock, Shard};
 use crate::wheel::{ScheduleTier, TimeWheel};
 use crate::{Cache, EvictReason, Expiry, NO_TTL};
@@ -860,7 +860,7 @@ fn test_concurrent_close_prevents_orphan_entries() {
 
 #[test]
 fn test_real_time_adaptive_early_wakeup_expiration() {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
 
     // Fixed 1s wheel wakes up early in ~50ms via the 5ms bitset sub-wheel.
@@ -970,60 +970,89 @@ fn test_off_lock_overflow_sort_merge_and_clear() {
 }
 
 #[test]
-fn test_evict_workers_burst_and_close() {
-    const TOTAL: usize = 600;
-    let expired_count = Arc::new(AtomicI32::new(0));
-    let second_fired = Arc::new(AtomicBool::new(false));
-    let counter_cb = Arc::clone(&expired_count);
-    let second_cb = Arc::clone(&second_fired);
-
-    let c = Cache::<usize, ()>::builder()
-        .shards(4)
-        .wheel_size(16)
-        .evict_workers(4)
-        .on_evict(move |key, (), reason| {
-            if reason == EvictReason::Expired {
-                if key == TOTAL + 1 {
-                    second_cb.store(true, Ordering::Release);
-                } else {
-                    // Simulate moderately slow callback work.
-                    thread::sleep(Duration::from_micros(200));
-                    counter_cb.fetch_add(1, Ordering::AcqRel);
+fn test_background_callback_panic_does_not_stop_expiration() {
+    for workers in [0, 1] {
+        let (tx, rx) = mpsc::channel();
+        let c = Cache::builder()
+            .shards(1)
+            .evict_workers(workers)
+            .default_ttl(Duration::from_millis(5))
+            .on_evict(move |key, (), reason| {
+                tx.send((key, reason)).unwrap();
+                if key == 0 {
+                    panic!("first expiration");
                 }
-            }
-        })
-        .build();
+            })
+            .build();
 
-    for i in 0..TOTAL {
-        c.set_with_ttl(i, (), Duration::from_millis(40));
+        // Schedule a separate tick after the first callback has started.
+        for key in 0..2 {
+            c.set(key, ());
+            let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(event, (key, EvictReason::Expired));
+        }
     }
-
-    // A later key at 70ms should still expire out of the cache promptly even
-    // while workers execute the 40ms burst callbacks concurrently.
-    c.set_with_ttl(TOTAL + 1, (), Duration::from_millis(70));
-
-    // Wait until the 70ms key is expired out of the cache (must finish well before 1s).
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while c.has(&(TOTAL + 1)) {
-        assert!(
-            Instant::now() < deadline,
-            "expected ticker thread to expire key TOTAL+1 without stalling on workers"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    // Wait briefly so all expired entries have been dispatched, then close()
-    // must wait for every in-flight worker callback to finish before returning.
-    thread::sleep(Duration::from_millis(150));
-    c.close();
-
-    assert_eq!(expired_count.load(Ordering::Acquire), TOTAL as i32);
-    assert!(second_fired.load(Ordering::Acquire));
 }
 
 #[test]
-fn test_sub_slots_lazily_allocated_and_plain_drop_outside_lock() {
-    // 1. Plain NO_TTL / whole-second cache must not allocate sub_slots eagerly.
+fn test_close_continues_after_callback_panic() {
+    let (tx, rx) = mpsc::channel();
+    let c = Cache::builder()
+        .shards(1)
+        .default_ttl(NO_TTL)
+        .on_evict(move |_, (), reason| {
+            tx.send(reason).unwrap();
+            panic!("closing entry");
+        })
+        .build();
+    c.set(1, ());
+    c.set(2, ());
+    drop(c);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [EvictReason::Closed; 2]);
+}
+
+#[test]
+fn test_evict_workers_burst_and_close() {
+    for total in [EVICT_WORKER_CHUNK_SIZE, EVICT_WORKER_CHUNK_SIZE + 1, 600] {
+        let (clock, ms) = Clock::mock();
+        let mut driver = MockDriver::new(&clock, ms);
+        let (tx, rx) = mpsc::channel();
+        let c = Cache::builder()
+            .shards(1)
+            .evict_workers(4)
+            .default_ttl(Duration::from_millis(40))
+            .on_evict(move |key, (), reason| {
+                if reason == EvictReason::Expired {
+                    tx.send(key).unwrap();
+                }
+            })
+            .build_with_mock_clock(clock);
+
+        for key in 0..total {
+            c.set(key, ());
+        }
+        c.set_with_ttl(total, (), Duration::from_millis(70));
+        driver.sleep(&c, Duration::from_millis(70));
+
+        // Observe the later callback before close can drain expired entries itself.
+        let mut keys = Vec::new();
+        loop {
+            let key = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            keys.push(key);
+            if key == total {
+                break;
+            }
+        }
+        c.close();
+        keys.extend(rx.try_iter());
+        keys.sort_unstable();
+        assert_eq!(keys, (0..=total).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn test_sub_slots_lazily_allocated() {
+    // Plain NO_TTL / whole-second cache must not allocate sub_slots eagerly.
     let c = Cache::<String, i32>::builder()
         .shards(1)
         .default_ttl(NO_TTL)
@@ -1046,30 +1075,33 @@ fn test_sub_slots_lazily_allocated_and_plain_drop_outside_lock() {
         assert!(!state.wheel.sub_slots.is_empty());
     }
     c.close();
+}
 
-    // 2. Replacing a value in a plain Cache (no on_evict) must drop the old
-    // value outside the shard write lock (re-entering Cache in Drop must not deadlock).
-    struct ReentrantDrop(Arc<OnceLock<Arc<Cache<String, ReentrantDrop>>>>);
-    impl Drop for ReentrantDrop {
+#[test]
+fn test_plain_values_drop_outside_shard_lock() {
+    struct Probe(Weak<CacheInner<u8, Probe>>, mpsc::Sender<bool>);
+    impl Drop for Probe {
         fn drop(&mut self) {
-            if let Some(cache) = self.0.get() {
-                let _ = cache.len();
-            }
+            let inner = self.0.upgrade().unwrap();
+            let unlocked = inner.shards[0].state.try_read().is_ok();
+            self.1.send(unlocked).unwrap();
         }
     }
 
-    let slot: Arc<OnceLock<Arc<Cache<String, ReentrantDrop>>>> = Arc::new(OnceLock::new());
-    let c2 = Arc::new(
-        Cache::<String, ReentrantDrop>::builder()
-            .shards(1)
-            .default_ttl(Duration::from_secs(60))
-            .build(),
-    );
-    let _ = slot.set(Arc::clone(&c2));
-    c2.set("k".into(), ReentrantDrop(Arc::clone(&slot)));
-    c2.set("k".into(), ReentrantDrop(Arc::clone(&slot)));
-    // Break Arc cycle before test ends.
-    c2.clear();
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, ms);
+    let (tx, rx) = mpsc::channel();
+    let c = Cache::builder().shards(1).build_with_mock_clock(clock);
+    let value = || Probe(Arc::downgrade(&c.inner), tx.clone());
+    c.set_with_ttl(0, value(), NO_TTL);
+    c.set_with_ttl(0, value(), Duration::from_millis(50));
+    c.set_with_ttl(1, value(), Duration::from_secs(1));
+    c.set_with_ttl(2, value(), NO_TTL);
+    c.delete(&2);
+    driver.sleep(&c, Duration::from_secs(1));
+
+    // Replacement, delete, sub-wheel expiration, and whole-second expiration.
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [true; 4]);
 }
 
 #[test]
@@ -1126,10 +1158,19 @@ fn test_lazy_wheel_slots_and_phase_lock() {
         "mid-second expired at {got}ms, want within [3700, 3705]ms"
     );
 
-    // 2. After clear() at a mid-second offset, has_timed resets to false and
-    // subsequent sub-only & touch-promoted entries stay accurate.
+    // 2. After clear() at a mid-second offset, has_timed resets to false,
+    // main wheel slots are released, and subsequent entries stay accurate.
     c.clear();
     assert!(!c.inner.shards[0].has_timed.load(Ordering::Acquire));
+    assert!(
+        c.inner.shards[0]
+            .state
+            .read()
+            .unwrap()
+            .wheel
+            .slots
+            .is_empty()
+    );
 
     c.set_with_ttl("sub-only".into(), 3, Duration::from_millis(80));
     driver.sleep(&c, Duration::from_millis(85));

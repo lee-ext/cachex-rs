@@ -172,13 +172,6 @@ where
         only_if_absent: bool,
     ) -> (bool, Option<NonZeroU64>) {
         let has_evict = self.on_evict.is_some();
-        // Defer monotonic clock reads on `NO_TTL` writes unless a live timed
-        // entry check or capacity eviction actually requires `now`.
-        let mut now = match ttl {
-            Expiry::Never => None,
-            Expiry::After(_) => Some(self.clock.now_ms()),
-        };
-
         // Declared outside the lock guard so heavy `V` destructors always run
         // outside the shard write lock even when `on_evict` is not configured.
         let evicted: Option<EvictedEntry<K, V>>;
@@ -190,6 +183,13 @@ where
             if state.closed {
                 return (false, None);
             }
+            // Read the monotonic clock inside the write lock so lock-wait time
+            // does not eat into short TTLs, while still deferring clock reads
+            // on `NO_TTL` writes unless an expiry check or eviction needs `now`.
+            let now = match ttl {
+                Expiry::Never => None,
+                Expiry::After(_) => Some(self.clock.now_ms()),
+            };
             let at_capacity = self.max_entries > 0 && state.items.len() >= self.max_entries;
             let ShardState {
                 items,
@@ -202,62 +202,41 @@ where
             let need_compact;
             (evicted, _dropped_val, early, need_compact) = match items.entry(key) {
                 hash_map::Entry::Occupied(mut occ) => {
-                    let old_expire_at = occ.get().expire_at;
-                    if only_if_absent {
-                        match old_expire_at {
-                            None => return (false, None),
-                            Some(exp) => {
-                                let ts = *now.get_or_insert_with(|| self.clock.now_ms());
-                                if ts < exp {
-                                    return (false, None);
-                                }
-                            }
-                        }
+                    let expired = (only_if_absent || has_evict)
+                        && occ
+                            .get()
+                            .expire_at
+                            .is_some_and(|exp| now.unwrap_or_else(|| self.clock.now_ms()) >= exp);
+                    if only_if_absent && !expired {
+                        return (false, None);
                     }
-                    let (old_val, reason, early_ms, added_overflow) = match ttl {
+                    let (old_val, early_ms, added_overflow) = match ttl {
                         Expiry::Never => {
-                            let reason = if has_evict {
-                                match old_expire_at {
-                                    Some(exp) => {
-                                        let ts = *now.get_or_insert_with(|| self.clock.now_ms());
-                                        if ts >= exp {
-                                            EvictReason::Expired
-                                        } else {
-                                            EvictReason::Replaced
-                                        }
-                                    }
-                                    None => EvictReason::Replaced,
-                                }
-                            } else {
-                                EvictReason::Replaced
-                            };
-                            *version = version.wrapping_add(1);
-                            let new_ver = *version & !VERSION_FLAGS_MASK;
                             let e = occ.get_mut();
-                            let old_val = std::mem::replace(&mut e.value, value);
                             e.expire_at = None;
-                            e.version = new_ver;
-                            (old_val, reason, None, false)
+                            e.version = next_version(version, None);
+                            (std::mem::replace(&mut e.value, value), None, false)
                         }
-                        Expiry::After(d) => {
-                            let ts = now.expect("finite TTL read clock before lock");
-                            replace_occupied_timed(
-                                wheel,
-                                &self.has_timed,
-                                version,
-                                &mut occ,
-                                value,
-                                d,
-                                ts,
-                            )
-                        }
+                        Expiry::After(d) => replace_occupied_timed(
+                            wheel,
+                            &self.has_timed,
+                            version,
+                            &mut occ,
+                            value,
+                            d,
+                            now.expect("finite TTL requires a timestamp"),
+                        ),
                     };
                     if has_evict {
                         (
                             Some(EvictedEntry {
                                 key: occ.key().clone(),
                                 value: old_val,
-                                reason,
+                                reason: if expired {
+                                    EvictReason::Expired
+                                } else {
+                                    EvictReason::Replaced
+                                },
                             }),
                             None,
                             early_ms,
@@ -269,7 +248,7 @@ where
                 }
                 hash_map::Entry::Vacant(vac) => {
                     if at_capacity {
-                        let ts_for_evict = *now.get_or_insert_with(|| self.clock.now_ms());
+                        let ts_for_evict = now.unwrap_or_else(|| self.clock.now_ms());
                         let key = vac.into_key();
                         let victim = evict_one_locked(items, ts_for_evict);
                         let (entry, early_ms, added_overflow) =
@@ -312,13 +291,7 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let mut now = match ttl {
-            Expiry::After(d) if !d.is_zero() => Some(self.clock.now_ms()),
-            _ => None,
-        };
-        let has_evict = self.on_evict.is_some();
-        let mut evicted: Option<EvictedEntry<K, V>> = None;
-        let mut _dropped_val: Option<V> = None;
+        let mut evicted = None;
         let mut early: Option<NonZeroU64> = None;
         let existed_live;
 
@@ -338,46 +311,36 @@ where
                 return (false, None);
             };
 
-            let is_expired = existing.expire_at.is_some_and(|exp| {
-                let ts = *now.get_or_insert_with(|| self.clock.now_ms());
-                ts >= exp
-            });
+            let now = match ttl {
+                Expiry::After(d) if !d.is_zero() => Some(self.clock.now_ms()),
+                _ => None,
+            };
+            let expired = existing
+                .expire_at
+                .is_some_and(|exp| now.unwrap_or_else(|| self.clock.now_ms()) >= exp);
 
-            if is_expired {
+            if expired || ttl.is_immediate_expire() {
                 let (k, removed) = items.remove_entry(key).expect("key verified present");
-                if has_evict {
-                    evicted = Some(EvictedEntry {
-                        key: k,
-                        value: removed.value,
-                        reason: EvictReason::Expired,
-                    });
-                } else {
-                    _dropped_val = Some(removed.value);
-                }
-                existed_live = false;
-            } else if ttl.is_immediate_expire() {
-                let (k, removed) = items.remove_entry(key).expect("key verified present");
-                if has_evict {
-                    evicted = Some(EvictedEntry {
-                        key: k,
-                        value: removed.value,
-                        reason: EvictReason::Deleted,
-                    });
-                } else {
-                    _dropped_val = Some(removed.value);
-                }
+                evicted = Some(EvictedEntry {
+                    key: k,
+                    value: removed.value,
+                    reason: if expired {
+                        EvictReason::Expired
+                    } else {
+                        EvictReason::Deleted
+                    },
+                });
                 maybe_compact_overflow_locked(&mut state);
-                existed_live = true;
+                existed_live = !expired;
             } else {
                 match ttl {
                     Expiry::Never => {
-                        *version = version.wrapping_add(1);
                         existing.expire_at = None;
-                        existing.version = *version & !VERSION_FLAGS_MASK;
+                        existing.version = next_version(version, None);
                         return (true, None);
                     }
                     Expiry::After(d) => {
-                        let ts = now.expect("finite TTL read clock before lock");
+                        let ts = now.expect("finite TTL requires a timestamp");
                         let exp = add_duration(ts, d);
                         ensure_timed_locked(wheel, &self.has_timed, ts);
 
@@ -392,13 +355,7 @@ where
                         ) {
                             existing.expire_at = Some(exp);
                         } else {
-                            *version = version.wrapping_add(1);
-                            let mut new_ver = *version & !VERSION_FLAGS_MASK;
-                            match new_tier {
-                                ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
-                                ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
-                                ScheduleTier::Overflow => {}
-                            }
+                            let new_ver = next_version(version, Some(new_tier));
                             existing.expire_at = Some(exp);
                             existing.version = new_ver;
 
@@ -463,28 +420,48 @@ where
         e.expire_at.is_none_or(|exp| self.clock.now_ms() < exp)
     }
 
+    // Classify deadline before overflow compaction so compaction latency cannot
+    // push a live removal across its deadline; skip clock reads for plain `delete`.
+    fn remove_entry<Q>(&self, key: &Q, classify_expired: bool) -> Option<EvictedEntry<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return None;
+        }
+        let (key, entry) = state.items.remove_entry(key)?;
+        let reason = if classify_expired
+            && entry
+                .expire_at
+                .is_some_and(|exp| self.clock.now_ms() >= exp)
+        {
+            EvictReason::Expired
+        } else {
+            EvictReason::Deleted
+        };
+        maybe_compact_overflow_locked(&mut state);
+        Some(EvictedEntry {
+            key,
+            value: entry.value,
+            reason,
+        })
+    }
+
     pub(crate) fn take<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (owned_key, existing) = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if state.closed {
-                return None;
-            }
-            let removed = state.items.remove_entry(key)?;
-            maybe_compact_overflow_locked(&mut state);
-            removed
-        };
-
-        if existing.expire_at.is_some_and(|exp| self.clock.now_ms() >= exp) {
+        let entry = self.remove_entry(key, true)?;
+        if entry.reason == EvictReason::Expired {
             if let Some(cb) = &self.on_evict {
-                cb(owned_key, existing.value, EvictReason::Expired);
+                cb(entry.key, entry.value, entry.reason);
             }
             return None;
         }
-        Some(existing.value)
+        Some(entry.value)
     }
 
     pub(crate) fn delete<Q>(&self, key: &Q)
@@ -492,25 +469,10 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let removed = {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if state.closed {
-                return;
-            }
-            let removed = state.items.remove_entry(key);
-            if removed.is_some() {
-                maybe_compact_overflow_locked(&mut state);
-            }
-            removed
-        };
-
-        if let (Some(cb), Some((owned_key, existing))) = (&self.on_evict, removed) {
-            let reason = if existing.expire_at.is_some_and(|exp| self.clock.now_ms() >= exp) {
-                EvictReason::Expired
-            } else {
-                EvictReason::Deleted
-            };
-            cb(owned_key, existing.value, reason);
+        if let Some(entry) = self.remove_entry(key, self.on_evict.is_some())
+            && let Some(cb) = &self.on_evict
+        {
+            cb(entry.key, entry.value, entry.reason);
         }
     }
 
@@ -523,7 +485,6 @@ where
     }
 
     fn clear_and_close(&self, reason: EvictReason, mark_closed: bool) {
-        let now = self.clock.now_ms();
         let has_evict = self.on_evict.is_some();
         let drained: Vec<EvictedEntry<K, V>>;
         let _dropped_items: HashMap<K, Entry<V>>;
@@ -533,6 +494,7 @@ where
             if state.closed {
                 return;
             }
+            let now = self.clock.now_ms();
             if mark_closed {
                 state.closed = true;
             }
@@ -566,7 +528,11 @@ where
 
         if let Some(cb) = &self.on_evict {
             for item in drained {
-                cb(item.key, item.value, item.reason);
+                if mark_closed {
+                    item.notify_isolated(cb);
+                } else {
+                    cb(item.key, item.value, item.reason);
+                }
             }
         }
     }
@@ -580,8 +546,8 @@ where
     where
         V: Clone,
     {
-        let now = self.clock.now_ms();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let now = self.clock.now_ms();
         let mut out = Vec::with_capacity(state.items.len());
         for (k, e) in &state.items {
             if e.expire_at.is_some_and(|exp| now >= exp) {
@@ -603,7 +569,7 @@ where
     ) where
         D: FnMut(&mut Vec<EvictedEntry<K, V>>),
     {
-        let has_evict = self.on_evict.is_some();
+        let defer_drop = self.on_evict.is_some() || std::mem::needs_drop::<V>();
         let mut sort_job = None;
 
         {
@@ -625,7 +591,7 @@ where
                 };
                 if now >= exp {
                     let (k, removed) = items.remove_entry(key).expect("key verified present");
-                    if has_evict {
+                    if defer_drop {
                         buf.push(EvictedEntry {
                             key: k,
                             value: removed.value,
@@ -645,7 +611,7 @@ where
                 .store(wheel.next_sub_expire_ms(), Ordering::SeqCst);
         }
 
-        if has_evict && !buf.is_empty() {
+        if !buf.is_empty() {
             dispatch(buf);
         }
 
@@ -669,7 +635,7 @@ where
     ) where
         D: FnMut(&mut Vec<EvictedEntry<K, V>>),
     {
-        let has_evict = self.on_evict.is_some();
+        let defer_drop = self.on_evict.is_some() || std::mem::needs_drop::<V>();
 
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -683,7 +649,7 @@ where
                     let cur = occ.get();
                     if cur.version == version && cur.expire_at.is_some_and(|exp| now >= exp) {
                         let (k, removed) = occ.remove_entry();
-                        if has_evict {
+                        if defer_drop {
                             buf.push(EvictedEntry {
                                 key: k,
                                 value: removed.value,
@@ -700,7 +666,7 @@ where
                 .store(wheel.next_sub_expire_ms(), Ordering::SeqCst);
         }
 
-        if has_evict && !buf.is_empty() {
+        if !buf.is_empty() {
             dispatch(buf);
         }
     }
@@ -714,6 +680,17 @@ fn ensure_timed_locked<K>(wheel: &mut TimeWheel<K>, has_timed: &AtomicBool, now:
     }
 }
 
+#[inline]
+fn next_version(counter: &mut u64, tier: Option<ScheduleTier>) -> u64 {
+    *counter = counter.wrapping_add(1);
+    let flags = match tier {
+        Some(ScheduleTier::Wheel) => IN_WHEEL_FLAG,
+        Some(ScheduleTier::Sub) => IN_SUB_WHEEL_FLAG,
+        Some(ScheduleTier::Overflow) | None => 0,
+    };
+    (*counter & !VERSION_FLAGS_MASK) | flags
+}
+
 fn replace_occupied_timed<K, V>(
     wheel: &mut TimeWheel<K>,
     has_timed: &AtomicBool,
@@ -722,19 +699,13 @@ fn replace_occupied_timed<K, V>(
     value: V,
     ttl: Duration,
     now: NonZeroU64,
-) -> (V, EvictReason, Option<NonZeroU64>, bool)
+) -> (V, Option<NonZeroU64>, bool)
 where
     K: Clone,
 {
     let exp = add_duration(now, ttl);
     let old_expire_at = occ.get().expire_at;
     let old_version = occ.get().version;
-
-    let reason = if old_expire_at.is_some_and(|old_exp| now >= old_exp) {
-        EvictReason::Expired
-    } else {
-        EvictReason::Replaced
-    };
 
     ensure_timed_locked(wheel, has_timed, now);
 
@@ -743,23 +714,16 @@ where
         let e = occ.get_mut();
         let old_val = std::mem::replace(&mut e.value, value);
         e.expire_at = Some(exp);
-        return (old_val, reason, None, false);
+        return (old_val, None, false);
     }
 
-    *version_counter = version_counter.wrapping_add(1);
-    let mut new_ver = *version_counter & !VERSION_FLAGS_MASK;
-    match new_tier {
-        ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
-        ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
-        ScheduleTier::Overflow => {}
-    }
-
+    let new_ver = next_version(version_counter, Some(new_tier));
     let early = wheel.add_classified(occ.key().clone(), new_ver, exp.get(), new_bucket, new_tier);
     let e = occ.get_mut();
     let old_val = std::mem::replace(&mut e.value, value);
     e.expire_at = Some(exp);
     e.version = new_ver;
-    (old_val, reason, early, new_tier == ScheduleTier::Overflow)
+    (old_val, early, new_tier == ScheduleTier::Overflow)
 }
 
 fn schedule_new<K, V>(
@@ -774,29 +738,23 @@ fn schedule_new<K, V>(
 where
     K: Clone,
 {
-    *version_counter = version_counter.wrapping_add(1);
-    let mut new_ver = *version_counter & !VERSION_FLAGS_MASK;
-    let (expire_at, early, added_overflow) = match ttl {
-        Expiry::Never => (None, None, false),
+    let (version, expire_at, early, added_overflow) = match ttl {
+        Expiry::Never => (next_version(version_counter, None), None, None, false),
         Expiry::After(d) => {
-            let ts = now.expect("finite TTL read clock before lock");
+            let ts = now.expect("finite TTL requires a timestamp");
             let exp = add_duration(ts, d);
             ensure_timed_locked(wheel, has_timed, ts);
             let (bucket, tier) = wheel.classify(exp.get());
-            match tier {
-                ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
-                ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
-                ScheduleTier::Overflow => {}
-            }
-            let early = wheel.add_classified(key.clone(), new_ver, exp.get(), bucket, tier);
-            (Some(exp), early, tier == ScheduleTier::Overflow)
+            let version = next_version(version_counter, Some(tier));
+            let early = wheel.add_classified(key.clone(), version, exp.get(), bucket, tier);
+            (version, Some(exp), early, tier == ScheduleTier::Overflow)
         }
     };
     (
         Entry {
             value,
             expire_at,
-            version: new_ver,
+            version,
         },
         early,
         added_overflow,
@@ -848,62 +806,42 @@ where
     }
 }
 
-/// Evicts one entry from a non-empty shard map using 5-key sampling
-/// (expired first, then earliest-expiring, then oldest), transferring ownership
-/// of both `K` and `V`.
-fn evict_one_locked<K, V>(
-    items: &mut HashMap<K, Entry<V>>,
-    now: NonZeroU64,
-) -> EvictedEntry<K, V>
+/// Evicts one entry from a non-empty shard map by sampling the first five
+/// entries in map iteration order (expired first, then earliest-expiring, then
+/// oldest version), transferring ownership of both `K` and `V`.
+fn evict_one_locked<K, V>(items: &mut HashMap<K, Entry<V>>, now: NonZeroU64) -> EvictedEntry<K, V>
 where
     K: Eq + Hash + Clone,
 {
-    debug_assert!(!items.is_empty());
-
-    let mut victim: Option<(K, Option<NonZeroU64>, u64)> = None;
-    for (sampled, (k, e)) in items.iter().enumerate() {
-        if e.expire_at.is_some_and(|exp| now >= exp) {
-            let expired_key = k.clone();
-            let removed = items
-                .remove(&expired_key)
-                .expect("sampled expired key present");
-            return EvictedEntry {
-                key: expired_key,
-                value: removed.value,
-                reason: EvictReason::Expired,
-            };
-        }
-        let better = match &victim {
-            None => true,
-            Some((_, cur_exp, cur_ver)) => {
-                is_better_victim((e.expire_at, e.version), (*cur_exp, *cur_ver))
-            }
-        };
-        if better {
-            victim = Some((k.clone(), e.expire_at, e.version));
-        }
-        if sampled + 1 >= EVICT_SAMPLE_SIZE {
+    let mut victim = None;
+    let mut reason = EvictReason::Capacity;
+    for (key, entry) in items.iter().take(EVICT_SAMPLE_SIZE) {
+        if entry.expire_at.is_some_and(|exp| now >= exp) {
+            victim = Some((key, entry));
+            reason = EvictReason::Expired;
             break;
+        }
+        if victim.is_none_or(|(_, current)| is_better_victim(entry, current)) {
+            victim = Some((key, entry));
         }
     }
 
-    let (victim_key, _, _) = victim.expect("evict_one_locked called on non-empty map");
-    let removed = items.remove(&victim_key).expect("sampled victim present");
+    let (key, _) = victim.expect("evict_one_locked called on non-empty map");
+    let key = key.clone();
+    let removed = items.remove(&key).expect("sampled victim present");
     EvictedEntry {
-        key: victim_key,
+        key,
         value: removed.value,
-        reason: EvictReason::Capacity,
+        reason,
     }
 }
 
 #[inline]
-fn is_better_victim(cand: (Option<NonZeroU64>, u64), cur: (Option<NonZeroU64>, u64)) -> bool {
-    let (cand_exp, cand_ver) = cand;
-    let (cur_exp, cur_ver) = cur;
-    match (cand_exp, cur_exp) {
+fn is_better_victim<V>(candidate: &Entry<V>, current: &Entry<V>) -> bool {
+    match (candidate.expire_at, current.expire_at) {
         (Some(_), None) => true,
         (None, Some(_)) => false,
         (Some(c), Some(r)) if c != r => c < r,
-        _ => (cand_ver & !VERSION_FLAGS_MASK) < (cur_ver & !VERSION_FLAGS_MASK),
+        _ => (candidate.version & !VERSION_FLAGS_MASK) < (current.version & !VERSION_FLAGS_MASK),
     }
 }

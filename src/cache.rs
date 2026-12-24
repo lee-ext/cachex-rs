@@ -59,9 +59,9 @@ impl<K, V> CacheBuilder<K, V> {
 
     /// Sets an approximate maximum number of entries across the cache.
     ///
-    /// When a shard reaches its quota, new inserts evict one entry using 5-key
-    /// random sampling (expired first, then earliest-expiring, then oldest).
-    /// `0` disables the limit (default).
+    /// Each shard gets `ceil(n / shards)` entries. A full shard inspects the
+    /// first five entries in map iteration order, preferring expired entries,
+    /// then earliest-expiring, then oldest version. `0` disables the limit (default).
     pub fn max_entries(mut self, n: usize) -> Self {
         self.cfg.max_entries = n;
         self
@@ -78,19 +78,27 @@ impl<K, V> CacheBuilder<K, V> {
     }
 
     /// Registers an eviction callback invoked with owned `(key, value, reason)`
-    /// **outside** shard locks (safe to call back into `Cache`) at most once per
-    /// stored entry on expiration, capacity eviction, deletion, replacement, or
-    /// `close()` / `Drop`.
+    /// **outside** shard locks (safe to re-enter `Cache`, except never call
+    /// [`Cache::close`] on the same cache from inside `on_evict`) at most once
+    /// per stored entry on expiration, capacity eviction, deletion, replacement,
+    /// or `close()` / `Drop`.
     ///
     /// Use [`Cache::take`] to atomically remove and reclaim ownership of a live
     /// entry without triggering `on_evict`.
     ///
+    /// Timer callbacks run on the expiration thread or the optional
+    /// [`evict_workers`](Self::evict_workers) pool; mutations and shutdown run
+    /// on the calling thread. Under unwinding builds, timer and shutdown
+    /// callbacks isolate panics per entry so one failing callback cannot halt
+    /// expiration or shutdown; panics from ordinary mutations propagate to the
+    /// caller. With `panic = "abort"`, any panic terminates the process.
+    ///
     /// # Warning
-    /// Do **not** perform synchronous slow or blocking operations (network I/O,
-    /// RPC calls, database writes, disk flushes) inside `on_evict`, as they will
-    /// stall callers or delay the `<= 5ms` expiration scheduler. Offload slow
-    /// work to an async channel / worker thread, or configure
-    /// [`evict_workers`](Self::evict_workers) for burst expirations.
+    /// Keep callbacks short—do **not** perform synchronous slow or blocking
+    /// operations (network I/O, RPC calls, database writes, disk flushes)
+    /// inside `on_evict`, as they will stall callers or delay the expiration
+    /// scheduler. Offload slow work to an async channel / worker thread, or
+    /// configure [`evict_workers`](Self::evict_workers) for burst expirations.
     pub fn on_evict<F>(mut self, f: F) -> Self
     where
         F: Fn(K, V, EvictReason) + Send + Sync + 'static,
@@ -104,8 +112,8 @@ impl<K, V> CacheBuilder<K, V> {
     /// [`on_evict`](Self::on_evict) is not set). Default is `0`, which executes
     /// `on_evict` synchronously outside shard locks on the expiration thread.
     ///
-    /// Enable this option when large batches of entries may expire simultaneously
-    /// so callbacks do not stall the `<= 5ms` expiration scheduler.
+    /// A full worker queue backpressures the expiration thread until a worker
+    /// accepts another batch, and callbacks may complete out of order.
     pub fn evict_workers(mut self, n: usize) -> Self {
         self.cfg.evict_workers = n;
         self
@@ -229,8 +237,9 @@ pub(crate) struct CacheInner<K, V> {
 /// A concurrent, sharded in-memory TTL cache and keyed delayed-task wheel.
 ///
 /// Backed by per-shard `std::sync::RwLock`, a fixed 1-second time wheel paired
-/// with a 5ms bitset sub-wheel (`<= 5ms` precision, zero in-lock sorting), and
-/// an off-lock pre-sorted overflow buffer driven by a single background OS thread.
+/// with a 5ms bitset sub-wheel (zero in-lock sorting; actual callback latency
+/// depends on OS scheduling, lock contention, and callback load), and an
+/// off-lock pre-sorted overflow buffer driven by a single background OS thread.
 ///
 /// Configure [`CacheBuilder::on_evict`] to handle evicted entries (or run keyed
 /// delayed tasks with `Cache<K, ()>` or `Cache<K, Payload>`). Dropping `Cache`
@@ -319,7 +328,7 @@ where
                     .spawn(move || {
                         while let Some(batch) = worker_pool.recv() {
                             for item in batch {
-                                worker_cb(item.key, item.value, item.reason);
+                                item.notify_isolated(&worker_cb);
                             }
                         }
                     })
@@ -585,8 +594,8 @@ where
     }
 
     /// Returns the approximate number of entries across all shards in O(shards)
-    /// time. Expired entries are removed proactively by the time wheel and
-    /// lazily on read.
+    /// time. Reads hide expired entries immediately, though they may still
+    /// count toward `len()` until the time wheel or a mutation removes them.
     pub fn len(&self) -> usize {
         if self.inner.closed.load(Ordering::Acquire) {
             return 0;
@@ -705,26 +714,24 @@ where
 }
 
 fn dispatch_evicted<K, V>(inner: &CacheInner<K, V>, buf: &mut Vec<EvictedEntry<K, V>>) {
-    let Some(cb) = &inner.on_evict else {
-        buf.clear();
-        return;
-    };
     if buf.is_empty() {
         return;
     }
-    if let Some(pool) = &inner.evict_pool {
-        if buf.len() <= EVICT_WORKER_CHUNK_SIZE {
+    match (&inner.on_evict, &inner.evict_pool) {
+        (None, _) => buf.clear(),
+        (Some(_), Some(pool)) if buf.len() <= EVICT_WORKER_CHUNK_SIZE => {
             pool.send(std::mem::take(buf));
-        } else {
-            while !buf.is_empty() {
-                let chunk_len = buf.len().min(EVICT_WORKER_CHUNK_SIZE);
-                let chunk: Vec<EvictedEntry<K, V>> = buf.drain(..chunk_len).collect();
-                pool.send(chunk);
+        }
+        (Some(_), Some(pool)) => {
+            let mut items = buf.drain(..);
+            while items.len() > 0 {
+                pool.send(items.by_ref().take(EVICT_WORKER_CHUNK_SIZE).collect());
             }
         }
-    } else {
-        for item in buf.drain(..) {
-            cb(item.key, item.value, item.reason);
+        (Some(cb), None) => {
+            for item in buf.drain(..) {
+                item.notify_isolated(cb);
+            }
         }
     }
     if buf.capacity() > SLOT_SHRINK_CAP_THRESHOLD {

@@ -43,3 +43,12 @@ pub(crate) struct EvictedEntry<K, V> {
     pub(crate) value: V,
     pub(crate) reason: EvictReason,
 }
+
+impl<K, V> EvictedEntry<K, V> {
+    pub(crate) fn notify_isolated(self, cb: &OnEvictFn<K, V>) {
+        // Report through the panic hook, but keep processing the remaining entries.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(self.key, self.value, self.reason);
+        }));
+    }
+}

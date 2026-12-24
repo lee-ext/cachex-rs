@@ -335,7 +335,10 @@ impl<K> TimeWheel<K> {
         let sub_slots = &mut self.sub_slots;
         let sub_mask = &mut self.sub_mask;
         let mut did_work = false;
-        for item in slot.drain(..) {
+        // Main 1s slots sit idle for an entire wheel revolution (default 1h);
+        // release their Vec buffers immediately upon drain while keeping small
+        // buffer reuse for high-frequency 5ms sub-slots.
+        for item in std::mem::take(slot) {
             match on_item(&item.key, item.version) {
                 SlotOutcome::Stale => {}
                 SlotOutcome::Expired => did_work = true,
@@ -344,9 +347,6 @@ impl<K> TimeWheel<K> {
                     did_work = true;
                 }
             }
-        }
-        if slot.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
-            *slot = Vec::new();
         }
         did_work
     }
@@ -492,14 +492,7 @@ impl<K> TimeWheel<K> {
     }
 
     pub(crate) fn reset(&mut self, now: u64) {
-        for slot in &mut self.slots {
-            if !slot.is_empty() {
-                slot.clear();
-                if slot.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
-                    *slot = Vec::new();
-                }
-            }
-        }
+        self.slots = Box::default();
         for word_idx in 0..self.sub_mask.len() {
             let mut word = self.sub_mask[word_idx];
             while word != 0 {
