@@ -41,14 +41,19 @@ pub(crate) struct ExpireItem<K> {
 /// 1. `sub_slots`: lazily allocated 201 × 5ms sub-wheel slots covering `[0..1000ms]`
 ///    with a 256-bit occupancy bitset (`[u64; 4]`) for O(1) insert and O(1)
 ///    `trailing_zeros` next-wakeup lookup (`<= 5ms` precision, zero sorting).
-/// 2. `slots`: fixed 1s floor-indexed wheel slots for medium-term TTLs (up to
-///    `wheel_size` seconds). On slot drain, live entries with remaining
-///    sub-second TTL promote directly into `sub_slots` in O(1).
+/// 2. `slots`: lazily allocated fixed 1s floor-indexed wheel slots for
+///    medium-term TTLs (up to `wheel_size` seconds). On slot drain, live
+///    entries with remaining sub-second TTL promote directly into `sub_slots`
+///    in O(1).
 /// 3. `overflow`: entries beyond one wheel revolution (lazily sorted descending
 ///    by `expire_at`; detached and pre-sorted completely outside the shard lock
 ///    during idle ticks).
 pub(crate) struct TimeWheel<K> {
-    pub(crate) slots: Vec<Vec<WheelItem<K>>>,
+    /// Lazily allocated on first `ScheduleTier::Wheel` insert (or overflow
+    /// promotion) so `NO_TTL`-only, sub-second-only, and idle shards incur zero
+    /// 1s wheel slot memory overhead.
+    pub(crate) slots: Box<[Vec<WheelItem<K>>]>,
+    pub(crate) wheel_size: usize,
     /// Lazily allocated on first sub-second entry so caches using only `NO_TTL`
     /// or whole-second TTLs incur zero sub-wheel memory overhead.
     pub(crate) sub_slots: Box<[Vec<WheelItem<K>>]>,
@@ -65,12 +70,9 @@ pub(crate) struct TimeWheel<K> {
 
 impl<K> TimeWheel<K> {
     pub(crate) fn new(wheel_size: usize, tick_ms: u64, start_ms: u64) -> Self {
-        let mut slots = Vec::with_capacity(wheel_size);
-        for _ in 0..wheel_size {
-            slots.push(Vec::new());
-        }
         Self {
-            slots,
+            slots: Box::default(),
+            wheel_size: wheel_size.max(1),
             sub_slots: Box::default(),
             sub_mask: [0; 4],
             tick_ms: tick_ms.max(1),
@@ -80,6 +82,17 @@ impl<K> TimeWheel<K> {
             overflow_sorted: true,
             last_overflow_sort_tick: 0,
             epoch_gen: 0,
+        }
+    }
+
+    /// Aligns `current_tick` to `now` while keeping `start_ms` phase-locked to
+    /// the cache's 1s wheel ticks. Only valid when the wheel has no scheduled items.
+    #[inline]
+    pub(crate) fn sync_tick(&mut self, now: u64) {
+        if now > self.start_ms {
+            self.current_tick = (now - self.start_ms) / self.tick_ms;
+        } else {
+            self.current_tick = 0;
         }
     }
 
@@ -122,7 +135,7 @@ impl<K> TimeWheel<K> {
             return (b, ScheduleTier::Sub);
         }
         let delta = b - self.current_tick;
-        if delta <= self.slots.len() as u64 {
+        if delta <= self.wheel_size as u64 {
             (b, ScheduleTier::Wheel)
         } else {
             (b, ScheduleTier::Overflow)
@@ -153,7 +166,8 @@ impl<K> TimeWheel<K> {
                 NonZeroU64::new(self.sub_fire_ms(sub_idx))
             }
             ScheduleTier::Wheel => {
-                let idx = (bucket % self.slots.len() as u64) as usize;
+                ensure_slots(&mut self.slots, self.wheel_size);
+                let idx = (bucket % self.wheel_size as u64) as usize;
                 self.slots[idx].push(WheelItem { key, version });
                 None
             }
@@ -275,8 +289,10 @@ impl<K> TimeWheel<K> {
             matches!(on_item(&k, v), SlotOutcome::Expired)
         });
 
-        let n = self.slots.len() as u64;
-        if now_tick - self.current_tick >= n {
+        let n = self.wheel_size as u64;
+        if self.slots.is_empty() && self.overflow.is_empty() {
+            self.current_tick = now_tick;
+        } else if now_tick - self.current_tick >= n {
             self.current_tick = now_tick;
             for idx in 0..self.slots.len() {
                 if self.drain_slot(idx, &mut on_item) {
@@ -289,9 +305,11 @@ impl<K> TimeWheel<K> {
         } else {
             while self.current_tick < now_tick {
                 self.current_tick += 1;
-                let idx = (self.current_tick % n) as usize;
-                if self.drain_slot(idx, &mut on_item) {
-                    did_work = true;
+                if !self.slots.is_empty() {
+                    let idx = (self.current_tick % n) as usize;
+                    if self.drain_slot(idx, &mut on_item) {
+                        did_work = true;
+                    }
                 }
                 if self.current_tick.is_multiple_of(n) && self.promote_overflow(now, &mut on_item) {
                     did_work = true;
@@ -339,7 +357,7 @@ impl<K> TimeWheel<K> {
         if self.overflow_sorted || self.overflow.is_empty() {
             return false;
         }
-        let n = self.slots.len() as u64;
+        let n = self.wheel_size as u64;
         let ticks_until_rev = n - (self.current_tick % n);
         ticks_until_rev <= PRE_SORT_WINDOW_TICKS
             || self.current_tick.saturating_sub(self.last_overflow_sort_tick)
@@ -394,7 +412,8 @@ impl<K> TimeWheel<K> {
             self.sort_overflow();
         }
 
-        let n = self.slots.len() as u64;
+        let wheel_size = self.wheel_size;
+        let n = wheel_size as u64;
         // Promote items with bucket <= current_tick + n,
         // i.e., expire_at < start_ms + (current_tick + n + 1) * tick_ms.
         let window_end = self
@@ -443,6 +462,7 @@ impl<K> TimeWheel<K> {
                 did_work = true;
                 continue;
             }
+            ensure_slots(slots, wheel_size);
             let idx = (b % n) as usize;
             slots[idx].push(WheelItem {
                 key: item.key,
@@ -500,10 +520,18 @@ impl<K> TimeWheel<K> {
         }
         self.shrink_overflow_if_empty();
         self.overflow_sorted = true;
-        self.start_ms = now;
-        self.current_tick = 0;
-        self.last_overflow_sort_tick = 0;
+        self.sync_tick(now);
+        self.last_overflow_sort_tick = self.current_tick;
         self.epoch_gen = self.epoch_gen.wrapping_add(1);
+    }
+}
+
+#[inline]
+fn ensure_slots<K>(slots: &mut Box<[Vec<WheelItem<K>>]>, wheel_size: usize) {
+    if slots.is_empty() {
+        let mut v = Vec::with_capacity(wheel_size);
+        v.resize_with(wheel_size, Vec::new);
+        *slots = v.into_boxed_slice();
     }
 }
 
@@ -526,9 +554,7 @@ fn push_sub_slot<K>(
 ) -> usize {
     if sub_slots.is_empty() {
         let mut slots = Vec::with_capacity(SUB_WHEEL_SLOTS);
-        for _ in 0..SUB_WHEEL_SLOTS {
-            slots.push(Vec::new());
-        }
+        slots.resize_with(SUB_WHEEL_SLOTS, Vec::new);
         *sub_slots = slots.into_boxed_slice();
     }
     let sub_idx = sub_index_for(base_ms, expire_at);

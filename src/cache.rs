@@ -131,9 +131,19 @@ impl<K, V> CacheBuilder<K, V> {
     }
 }
 
-struct WakeState {
+pub(crate) struct WakeFlags {
     stop: bool,
     woken: bool,
+}
+
+/// Mutated scheduler wakeup state aligned to 128 bytes so it never shares a
+/// 64B (x86-64) or 128B (Apple Silicon) cache line with read-only hot fields
+/// in [`CacheInner`].
+#[repr(align(128))]
+pub(crate) struct WakeupState {
+    next_wakeup_ms: AtomicU64,
+    wake_lock: Mutex<WakeFlags>,
+    wake_cvar: Condvar,
 }
 
 struct EvictQueueState<K, V> {
@@ -202,17 +212,18 @@ impl<K, V> EvictPool<K, V> {
 }
 
 pub(crate) struct CacheInner<K, V> {
-    hasher: RandomState,
+    // Read-only (or write-once) hot fields accessed by every get/set.
+    pub(crate) hasher: RandomState,
     pub(crate) shards: Box<[Shard<K, V>]>,
-    mask: u64,
-    pub(crate) clock: Clock,
+    pub(crate) mask: u64,
+    pub(crate) closed: AtomicBool,
     default_ttl: Option<Expiry>,
+    pub(crate) clock: Clock,
     on_evict: Option<OnEvictFn<K, V>>,
-    next_wakeup_ms: AtomicU64,
     evict_pool: Option<Arc<EvictPool<K, V>>>,
-    closed: AtomicBool,
-    wake_lock: Mutex<WakeState>,
-    wake_cvar: Condvar,
+
+    // Isolated on its own 128B cache line(s) from hot read-only fields above.
+    pub(crate) wakeup: WakeupState,
 }
 
 /// A concurrent, sharded in-memory TTL cache and keyed delayed-task wheel.
@@ -280,6 +291,9 @@ where
             0
         };
 
+        // Capture a single phase origin shared by all shards and the ticker loop
+        // so 1s wheel buckets remain phase-locked across init, sync_tick, and reset.
+        let start_ms = clock.now_ms();
         let mut shards = Vec::with_capacity(cfg.shards);
         for _ in 0..cfg.shards {
             shards.push(Shard::new(
@@ -287,6 +301,7 @@ where
                 &cfg,
                 max_per_shard,
                 on_evict.clone(),
+                start_ms,
             ));
         }
 
@@ -320,24 +335,26 @@ where
             hasher: RandomState::new(),
             shards: shards.into_boxed_slice(),
             mask: (cfg.shards - 1) as u64,
-            clock,
-            default_ttl: cfg.default_ttl,
-            on_evict,
-            next_wakeup_ms: AtomicU64::new(0),
-            evict_pool,
             closed: AtomicBool::new(false),
-            wake_lock: Mutex::new(WakeState {
-                stop: false,
-                woken: false,
-            }),
-            wake_cvar: Condvar::new(),
+            default_ttl: cfg.default_ttl,
+            clock,
+            on_evict,
+            evict_pool,
+            wakeup: WakeupState {
+                next_wakeup_ms: AtomicU64::new(0),
+                wake_lock: Mutex::new(WakeFlags {
+                    stop: false,
+                    woken: false,
+                }),
+                wake_cvar: Condvar::new(),
+            },
         });
 
         let handle = if spawn_ticker {
             let bg = Arc::clone(&inner);
             let h = thread::Builder::new()
                 .name("cachex-ticker".into())
-                .spawn(move || tick_loop(bg))
+                .spawn(move || tick_loop(bg, start_ms))
                 .expect("cachex: failed to spawn background ticker thread");
             Some(h)
         } else {
@@ -366,18 +383,19 @@ where
     fn notify_early(&self, fire_ms: NonZeroU64) {
         // SeqCst load pairs with `tick_loop`'s SeqCst store to `next_wakeup_ms`
         // (Dekker protocol) so no concurrent sub-second write can miss a wakeup.
-        let next = self.inner.next_wakeup_ms.load(Ordering::SeqCst);
+        let next = self.inner.wakeup.next_wakeup_ms.load(Ordering::SeqCst);
         if next > 0 && fire_ms.get() >= next {
             return;
         }
         let mut wake = self
             .inner
+            .wakeup
             .wake_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !wake.woken {
             wake.woken = true;
-            self.inner.wake_cvar.notify_one();
+            self.inner.wakeup.wake_cvar.notify_one();
         }
     }
 
@@ -608,11 +626,12 @@ where
             {
                 let mut wake = self
                     .inner
+                    .wakeup
                     .wake_lock
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 wake.stop = true;
-                self.inner.wake_cvar.notify_all();
+                self.inner.wakeup.wake_cvar.notify_all();
             }
             if let Some(handle) = self
                 .ticker_handle
@@ -754,7 +773,9 @@ impl AdaptiveScheduler {
                 return None;
             }
             if wheel_due {
-                shard.on_wheel_tick(now, evict_buf, &mut dispatch);
+                if shard.has_timed.load(Ordering::Acquire) {
+                    shard.on_wheel_tick(now, evict_buf, &mut dispatch);
+                }
             } else {
                 let ne = shard.next_early_ms.load(Ordering::Acquire);
                 if ne > 0 && ne <= now_ms {
@@ -771,7 +792,11 @@ impl AdaptiveScheduler {
         // running the Dekker re-scan so a concurrent writer firing afterwards
         // sets `woken = true` and is guaranteed never to be missed.
         {
-            let mut wake = inner.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut wake = inner
+                .wakeup
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if wake.stop {
                 return None;
             }
@@ -780,12 +805,18 @@ impl AdaptiveScheduler {
 
         // Publish earliest wakeup target, then re-scan shards' `next_early_ms`
         // (Dekker SeqCst store-load ordering) so concurrent writes never miss a wakeup.
-        inner.next_wakeup_ms.store(earliest, Ordering::SeqCst);
+        inner
+            .wakeup
+            .next_wakeup_ms
+            .store(earliest, Ordering::SeqCst);
         for shard in inner.shards.iter() {
             let ne = shard.next_early_ms.load(Ordering::SeqCst);
             if ne > 0 && ne < earliest {
                 earliest = ne;
-                inner.next_wakeup_ms.store(earliest, Ordering::SeqCst);
+                inner
+                    .wakeup
+                    .next_wakeup_ms
+                    .store(earliest, Ordering::SeqCst);
             }
         }
 
@@ -793,11 +824,11 @@ impl AdaptiveScheduler {
     }
 }
 
-fn tick_loop<K, V>(inner: Arc<CacheInner<K, V>>)
+fn tick_loop<K, V>(inner: Arc<CacheInner<K, V>>, start_ms: NonZeroU64)
 where
     K: Eq + Hash + Clone,
 {
-    let mut scheduler = AdaptiveScheduler::new(inner.clock.now_ms());
+    let mut scheduler = AdaptiveScheduler::new(start_ms);
     let mut evict_buf: Vec<EvictedEntry<K, V>> = Vec::new();
 
     loop {
@@ -814,7 +845,11 @@ where
             continue;
         }
 
-        let mut wake = inner.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wake = inner
+            .wakeup
+            .wake_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if wake.stop {
             return;
         }
@@ -823,6 +858,7 @@ where
             continue;
         }
         let (mut wake, _) = inner
+            .wakeup
             .wake_cvar
             .wait_timeout(wake, Duration::from_millis(delay_ms))
             .unwrap_or_else(|e| e.into_inner());

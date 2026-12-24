@@ -4,7 +4,7 @@ use std::collections::hash_map::{self, OccupiedEntry};
 use std::hash::Hash;
 use std::num::NonZeroU64;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -67,11 +67,8 @@ fn duration_to_ms(d: Duration) -> u64 {
 }
 
 #[inline]
-fn add_ttl(now: NonZeroU64, ttl: Expiry) -> Option<NonZeroU64> {
-    match ttl {
-        Expiry::Never => None,
-        Expiry::After(d) => Some(now.saturating_add(duration_to_ms(d))),
-    }
+fn add_duration(now: NonZeroU64, d: Duration) -> NonZeroU64 {
+    now.saturating_add(duration_to_ms(d))
 }
 
 pub(crate) struct Entry<V> {
@@ -94,6 +91,9 @@ pub(crate) struct ShardState<K, V> {
 #[repr(align(128))]
 pub(crate) struct Shard<K, V> {
     pub(crate) state: RwLock<ShardState<K, V>>,
+    /// True once any TTL entry has been scheduled since init/reset. Read
+    /// lock-free by the 1s wheel ticker to skip write-locking `NO_TTL`-only shards.
+    pub(crate) has_timed: AtomicBool,
     /// Earliest scheduled 5ms sub-slot fire timestamp (`0` if none).
     /// Updated under shard write lock and read lock-free by the adaptive ticker.
     pub(crate) next_early_ms: AtomicU64,
@@ -111,15 +111,16 @@ where
         cfg: &Config,
         max_entries: usize,
         on_evict: Option<OnEvictFn<K, V>>,
+        start_ms: NonZeroU64,
     ) -> Self {
-        let now = clock.now_ms();
         Self {
             state: RwLock::new(ShardState {
                 closed: false,
                 items: HashMap::new(),
-                wheel: TimeWheel::new(cfg.wheel_size, FIXED_TICK_MS, now.get()),
+                wheel: TimeWheel::new(cfg.wheel_size, FIXED_TICK_MS, start_ms.get()),
                 version: 0,
             }),
+            has_timed: AtomicBool::new(false),
             next_early_ms: AtomicU64::new(0),
             clock,
             max_entries,
@@ -127,22 +128,25 @@ where
         }
     }
 
+    /// Updates `next_early_ms` when `early` strictly tightens this shard's
+    /// earliest 5ms sub-wheel wakeup, returning `Some(fire)` only when
+    /// `Cache::notify_early` needs to be called.
     #[inline]
     fn record_early_locked(&self, early: Option<NonZeroU64>) -> Option<NonZeroU64> {
-        if let Some(fire) = early {
-            let fire_ms = fire.get();
-            let cur = self.next_early_ms.load(Ordering::Relaxed);
-            if cur == 0 || fire_ms < cur {
-                // SeqCst pairs with Cache::next_wakeup_ms (Dekker protocol) so
-                // concurrent sub-second writes never miss an early wakeup.
-                self.next_early_ms.store(fire_ms, Ordering::SeqCst);
-            }
+        let fire = early?;
+        let fire_ms = fire.get();
+        let cur = self.next_early_ms.load(Ordering::Relaxed);
+        if cur == 0 || fire_ms < cur {
+            // SeqCst pairs with Cache::wakeup.next_wakeup_ms (Dekker protocol)
+            // so concurrent sub-second writes never miss an early wakeup.
+            self.next_early_ms.store(fire_ms, Ordering::SeqCst);
+            return Some(fire);
         }
-        early
+        None
     }
 
     /// Stores `(key, value, ttl)` and returns `Some(fire_ms)` if the entry
-    /// was placed in the 5ms sub-wheel and may require an early wakeup.
+    /// strictly tightened this shard's earliest 5ms sub-wheel wakeup.
     #[inline]
     pub(crate) fn set(&self, key: K, value: V, ttl: Expiry) -> Option<NonZeroU64> {
         if ttl.is_immediate_expire() {
@@ -168,43 +172,18 @@ where
         only_if_absent: bool,
     ) -> (bool, Option<NonZeroU64>) {
         let has_evict = self.on_evict.is_some();
+        // Defer monotonic clock reads on `NO_TTL` writes unless a live timed
+        // entry check or capacity eviction actually requires `now`.
+        let mut now = match ttl {
+            Expiry::Never => None,
+            Expiry::After(_) => Some(self.clock.now_ms()),
+        };
 
-        // Fast path for unbounded plain-cache `NO_TTL` writes: skip `Instant::now()`.
-        if !only_if_absent && ttl == Expiry::Never && !has_evict && self.max_entries == 0 {
-            let _dropped_outside_lock: Option<V>;
-            {
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-                if state.closed {
-                    return (false, None);
-                }
-                state.version = state.version.wrapping_add(1);
-                let new_ver = state.version & !VERSION_FLAGS_MASK;
-                _dropped_outside_lock = match state.items.entry(key) {
-                    hash_map::Entry::Occupied(mut occ) => {
-                        let e = occ.get_mut();
-                        e.expire_at = None;
-                        e.version = new_ver;
-                        Some(std::mem::replace(&mut e.value, value))
-                    }
-                    hash_map::Entry::Vacant(vac) => {
-                        vac.insert(Entry {
-                            value,
-                            expire_at: None,
-                            version: new_ver,
-                        });
-                        None
-                    }
-                };
-            }
-            return (true, None);
-        }
-
-        let now = self.clock.now_ms();
         // Declared outside the lock guard so heavy `V` destructors always run
         // outside the shard write lock even when `on_evict` is not configured.
         let evicted: Option<EvictedEntry<K, V>>;
         let _dropped_val: Option<V>;
-        let early: Option<NonZeroU64>;
+        let notify_early: Option<NonZeroU64>;
 
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -219,23 +198,64 @@ where
                 ..
             } = &mut *state;
 
+            let early;
             let need_compact;
             (evicted, _dropped_val, early, need_compact) = match items.entry(key) {
                 hash_map::Entry::Occupied(mut occ) => {
-                    if only_if_absent && occ.get().expire_at.is_none_or(|exp| now < exp) {
-                        return (false, None);
+                    let old_expire_at = occ.get().expire_at;
+                    if only_if_absent {
+                        match old_expire_at {
+                            None => return (false, None),
+                            Some(exp) => {
+                                let ts = *now.get_or_insert_with(|| self.clock.now_ms());
+                                if ts < exp {
+                                    return (false, None);
+                                }
+                            }
+                        }
                     }
-                    let old_key = if has_evict {
-                        Some(occ.key().clone())
-                    } else {
-                        None
+                    let (old_val, reason, early_ms, added_overflow) = match ttl {
+                        Expiry::Never => {
+                            let reason = if has_evict {
+                                match old_expire_at {
+                                    Some(exp) => {
+                                        let ts = *now.get_or_insert_with(|| self.clock.now_ms());
+                                        if ts >= exp {
+                                            EvictReason::Expired
+                                        } else {
+                                            EvictReason::Replaced
+                                        }
+                                    }
+                                    None => EvictReason::Replaced,
+                                }
+                            } else {
+                                EvictReason::Replaced
+                            };
+                            *version = version.wrapping_add(1);
+                            let new_ver = *version & !VERSION_FLAGS_MASK;
+                            let e = occ.get_mut();
+                            let old_val = std::mem::replace(&mut e.value, value);
+                            e.expire_at = None;
+                            e.version = new_ver;
+                            (old_val, reason, None, false)
+                        }
+                        Expiry::After(d) => {
+                            let ts = now.expect("finite TTL read clock before lock");
+                            replace_occupied_timed(
+                                wheel,
+                                &self.has_timed,
+                                version,
+                                &mut occ,
+                                value,
+                                d,
+                                ts,
+                            )
+                        }
                     };
-                    let (old_val, reason, early_ms, added_overflow) =
-                        replace_occupied(wheel, version, &mut occ, value, ttl, now);
-                    if let Some(k) = old_key {
+                    if has_evict {
                         (
                             Some(EvictedEntry {
-                                key: k,
+                                key: occ.key().clone(),
                                 value: old_val,
                                 reason,
                             }),
@@ -249,10 +269,11 @@ where
                 }
                 hash_map::Entry::Vacant(vac) => {
                     if at_capacity {
+                        let ts_for_evict = *now.get_or_insert_with(|| self.clock.now_ms());
                         let key = vac.into_key();
-                        let victim = evict_one_locked(items, now);
+                        let victim = evict_one_locked(items, ts_for_evict);
                         let (entry, early_ms, added_overflow) =
-                            schedule_new(wheel, version, &key, value, ttl, now);
+                            schedule_new(wheel, &self.has_timed, version, &key, value, ttl, now);
                         items.insert(key, entry);
                         if has_evict {
                             (Some(victim), None, early_ms, added_overflow)
@@ -260,14 +281,21 @@ where
                             (None, Some(victim.value), early_ms, added_overflow)
                         }
                     } else {
-                        let (entry, early_ms, added_overflow) =
-                            schedule_new(wheel, version, vac.key(), value, ttl, now);
+                        let (entry, early_ms, added_overflow) = schedule_new(
+                            wheel,
+                            &self.has_timed,
+                            version,
+                            vac.key(),
+                            value,
+                            ttl,
+                            now,
+                        );
                         vac.insert(entry);
                         (None, None, early_ms, added_overflow)
                     }
                 }
             };
-            self.record_early_locked(early);
+            notify_early = self.record_early_locked(early);
             if need_compact {
                 maybe_compact_overflow_locked(&mut state);
             }
@@ -276,7 +304,7 @@ where
         if let (Some(cb), Some(ev)) = (&self.on_evict, evicted) {
             cb(ev.key, ev.value, ev.reason);
         }
-        (true, early)
+        (true, notify_early)
     }
 
     pub(crate) fn touch<Q>(&self, key: &Q, ttl: Expiry) -> (bool, Option<NonZeroU64>)
@@ -284,7 +312,10 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let now = self.clock.now_ms();
+        let mut now = match ttl {
+            Expiry::After(d) if !d.is_zero() => Some(self.clock.now_ms()),
+            _ => None,
+        };
         let has_evict = self.on_evict.is_some();
         let mut evicted: Option<EvictedEntry<K, V>> = None;
         let mut _dropped_val: Option<V> = None;
@@ -307,7 +338,12 @@ where
                 return (false, None);
             };
 
-            if existing.expire_at.is_some_and(|exp| now >= exp) {
+            let is_expired = existing.expire_at.is_some_and(|exp| {
+                let ts = *now.get_or_insert_with(|| self.clock.now_ms());
+                ts >= exp
+            });
+
+            if is_expired {
                 let (k, removed) = items.remove_entry(key).expect("key verified present");
                 if has_evict {
                     evicted = Some(EvictedEntry {
@@ -333,45 +369,56 @@ where
                 maybe_compact_overflow_locked(&mut state);
                 existed_live = true;
             } else {
-                let expire_at = add_ttl(now, ttl);
-                let Some(exp) = expire_at else {
-                    *version = version.wrapping_add(1);
-                    existing.expire_at = None;
-                    existing.version = *version & !VERSION_FLAGS_MASK;
-                    return (true, None);
-                };
-
-                let (new_bucket, new_tier) = wheel.classify(exp.get());
-                if can_reuse_slot(
-                    wheel,
-                    existing.expire_at,
-                    existing.version,
-                    exp,
-                    new_bucket,
-                    new_tier,
-                ) {
-                    existing.expire_at = Some(exp);
-                } else {
-                    *version = version.wrapping_add(1);
-                    let mut new_ver = *version & !VERSION_FLAGS_MASK;
-                    match new_tier {
-                        ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
-                        ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
-                        ScheduleTier::Overflow => {}
+                match ttl {
+                    Expiry::Never => {
+                        *version = version.wrapping_add(1);
+                        existing.expire_at = None;
+                        existing.version = *version & !VERSION_FLAGS_MASK;
+                        return (true, None);
                     }
-                    existing.expire_at = Some(exp);
-                    existing.version = new_ver;
+                    Expiry::After(d) => {
+                        let ts = now.expect("finite TTL read clock before lock");
+                        let exp = add_duration(ts, d);
+                        ensure_timed_locked(wheel, &self.has_timed, ts);
 
-                    let owned_key = items
-                        .get_key_value(key)
-                        .expect("key verified present")
-                        .0
-                        .clone();
-                    let fire =
-                        wheel.add_classified(owned_key, new_ver, exp.get(), new_bucket, new_tier);
-                    early = self.record_early_locked(fire);
-                    if new_tier == ScheduleTier::Overflow {
-                        maybe_compact_overflow_locked(&mut state);
+                        let (new_bucket, new_tier) = wheel.classify(exp.get());
+                        if can_reuse_slot(
+                            wheel,
+                            existing.expire_at,
+                            existing.version,
+                            exp,
+                            new_bucket,
+                            new_tier,
+                        ) {
+                            existing.expire_at = Some(exp);
+                        } else {
+                            *version = version.wrapping_add(1);
+                            let mut new_ver = *version & !VERSION_FLAGS_MASK;
+                            match new_tier {
+                                ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
+                                ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
+                                ScheduleTier::Overflow => {}
+                            }
+                            existing.expire_at = Some(exp);
+                            existing.version = new_ver;
+
+                            let owned_key = items
+                                .get_key_value(key)
+                                .expect("key verified present")
+                                .0
+                                .clone();
+                            let fire = wheel.add_classified(
+                                owned_key,
+                                new_ver,
+                                exp.get(),
+                                new_bucket,
+                                new_tier,
+                            );
+                            early = self.record_early_locked(fire);
+                            if new_tier == ScheduleTier::Overflow {
+                                maybe_compact_overflow_locked(&mut state);
+                            }
+                        }
                     }
                 }
                 existed_live = true;
@@ -513,6 +560,7 @@ where
                 drained = Vec::new();
             }
             state.wheel.reset(now.get());
+            self.has_timed.store(false, Ordering::Release);
             self.next_early_ms.store(0, Ordering::SeqCst);
         }
 
@@ -658,36 +706,37 @@ where
     }
 }
 
-fn replace_occupied<K, V>(
+#[inline]
+fn ensure_timed_locked<K>(wheel: &mut TimeWheel<K>, has_timed: &AtomicBool, now: NonZeroU64) {
+    if !has_timed.load(Ordering::Relaxed) {
+        wheel.sync_tick(now.get());
+        has_timed.store(true, Ordering::Release);
+    }
+}
+
+fn replace_occupied_timed<K, V>(
     wheel: &mut TimeWheel<K>,
+    has_timed: &AtomicBool,
     version_counter: &mut u64,
     occ: &mut OccupiedEntry<'_, K, Entry<V>>,
     value: V,
-    ttl: Expiry,
+    ttl: Duration,
     now: NonZeroU64,
 ) -> (V, EvictReason, Option<NonZeroU64>, bool)
 where
     K: Clone,
 {
-    let expire_at = add_ttl(now, ttl);
+    let exp = add_duration(now, ttl);
     let old_expire_at = occ.get().expire_at;
     let old_version = occ.get().version;
 
-    let reason = if old_expire_at.is_some_and(|exp| now >= exp) {
+    let reason = if old_expire_at.is_some_and(|old_exp| now >= old_exp) {
         EvictReason::Expired
     } else {
         EvictReason::Replaced
     };
 
-    let Some(exp) = expire_at else {
-        *version_counter = version_counter.wrapping_add(1);
-        let new_ver = *version_counter & !VERSION_FLAGS_MASK;
-        let e = occ.get_mut();
-        let old_val = std::mem::replace(&mut e.value, value);
-        e.expire_at = None;
-        e.version = new_ver;
-        return (old_val, reason, None, false);
-    };
+    ensure_timed_locked(wheel, has_timed, now);
 
     let (new_bucket, new_tier) = wheel.classify(exp.get());
     if can_reuse_slot(wheel, old_expire_at, old_version, exp, new_bucket, new_tier) {
@@ -715,29 +764,33 @@ where
 
 fn schedule_new<K, V>(
     wheel: &mut TimeWheel<K>,
+    has_timed: &AtomicBool,
     version_counter: &mut u64,
     key: &K,
     value: V,
     ttl: Expiry,
-    now: NonZeroU64,
+    now: Option<NonZeroU64>,
 ) -> (Entry<V>, Option<NonZeroU64>, bool)
 where
     K: Clone,
 {
-    let expire_at = add_ttl(now, ttl);
     *version_counter = version_counter.wrapping_add(1);
     let mut new_ver = *version_counter & !VERSION_FLAGS_MASK;
-    let (early, added_overflow) = if let Some(exp) = expire_at {
-        let (bucket, tier) = wheel.classify(exp.get());
-        match tier {
-            ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
-            ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
-            ScheduleTier::Overflow => {}
+    let (expire_at, early, added_overflow) = match ttl {
+        Expiry::Never => (None, None, false),
+        Expiry::After(d) => {
+            let ts = now.expect("finite TTL read clock before lock");
+            let exp = add_duration(ts, d);
+            ensure_timed_locked(wheel, has_timed, ts);
+            let (bucket, tier) = wheel.classify(exp.get());
+            match tier {
+                ScheduleTier::Wheel => new_ver |= IN_WHEEL_FLAG,
+                ScheduleTier::Sub => new_ver |= IN_SUB_WHEEL_FLAG,
+                ScheduleTier::Overflow => {}
+            }
+            let early = wheel.add_classified(key.clone(), new_ver, exp.get(), bucket, tier);
+            (Some(exp), early, tier == ScheduleTier::Overflow)
         }
-        let early = wheel.add_classified(key.clone(), new_ver, exp.get(), bucket, tier);
-        (early, tier == ScheduleTier::Overflow)
-    } else {
-        (None, false)
     };
     (
         Entry {

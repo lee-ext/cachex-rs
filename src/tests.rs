@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cache::AdaptiveScheduler;
+use crate::cache::{AdaptiveScheduler, CacheInner, WakeupState};
 use crate::config::{Config, FIXED_TICK_MS};
 use crate::shard::{Clock, Shard};
 use crate::wheel::{ScheduleTier, TimeWheel};
@@ -186,7 +186,8 @@ fn test_composite_struct_key() {
 #[test]
 fn test_lazy_expiration_before_tick() {
     let (clock, ms) = Clock::mock();
-    let s = Shard::<String, String>::new(clock, &Config::default(), 0, None);
+    let start_ms = clock.now_ms();
+    let s = Shard::<String, String>::new(clock, &Config::default(), 0, None, start_ms);
 
     s.set(
         "k".into(),
@@ -792,6 +793,7 @@ fn test_take_transfers_ownership_without_on_evict() {
     let shard_events: Arc<Mutex<Vec<(String, String, EvictReason)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let shard_cb = Arc::clone(&shard_events);
+    let start_ms = clock.now_ms();
     let s = Shard::<String, String>::new(
         clock,
         &Config::default(),
@@ -799,6 +801,7 @@ fn test_take_transfers_ownership_without_on_evict() {
         Some(Arc::new(move |k, v, r| {
             shard_cb.lock().unwrap().push((k, v, r));
         })),
+        start_ms,
     );
     s.set(
         "exp".into(),
@@ -1067,4 +1070,232 @@ fn test_sub_slots_lazily_allocated_and_plain_drop_outside_lock() {
     c2.set("k".into(), ReentrantDrop(Arc::clone(&slot)));
     // Break Arc cycle before test ends.
     c2.clear();
+}
+
+#[test]
+fn test_lazy_wheel_slots_and_phase_lock() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let expired_at = Arc::new(AtomicU64::new(0));
+    let expired_cb = Arc::clone(&expired_at);
+    let clock_cb = Arc::clone(&ms);
+
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(5)
+        .on_evict(move |_k, _v, reason| {
+            if reason == EvictReason::Expired {
+                expired_cb.store(clock_cb.load(Ordering::Acquire), Ordering::Release);
+            }
+        })
+        .build_with_mock_clock(clock);
+
+    // 1. Pure NO_TTL shard: wheel.slots stays unallocated and has_timed stays false.
+    c.set_with_ttl("forever".into(), 1, NO_TTL);
+    {
+        let shard = &c.inner.shards[0];
+        let state = shard.state.read().unwrap();
+        assert!(
+            state.wheel.slots.is_empty(),
+            "expected slots to stay unallocated for NO_TTL-only shard"
+        );
+        assert!(
+            !shard.has_timed.load(Ordering::Acquire),
+            "expected has_timed=false for NO_TTL-only shard"
+        );
+    }
+
+    // Advance 2.5s (mid-second offset) while idle, then schedule a 1200ms entry.
+    // Phase-locked sync_tick must keep 1s buckets aligned to the scheduler so
+    // expiration lands within <= 5ms of 3700ms (not delayed to 4000ms).
+    driver.sleep(&c, Duration::from_millis(2500));
+
+    c.set_with_ttl("mid-second".into(), 2, Duration::from_millis(1200));
+    {
+        let shard = &c.inner.shards[0];
+        let state = shard.state.read().unwrap();
+        assert_eq!(state.wheel.slots.len(), 5);
+        assert!(shard.has_timed.load(Ordering::Acquire));
+    }
+
+    driver.sleep(&c, Duration::from_millis(1205));
+    assert!(!c.has("mid-second"));
+    let got = expired_at.load(Ordering::Acquire);
+    assert!(
+        (3700..=3705).contains(&got),
+        "mid-second expired at {got}ms, want within [3700, 3705]ms"
+    );
+
+    // 2. After clear() at a mid-second offset, has_timed resets to false and
+    // subsequent sub-only & touch-promoted entries stay accurate.
+    c.clear();
+    assert!(!c.inner.shards[0].has_timed.load(Ordering::Acquire));
+
+    c.set_with_ttl("sub-only".into(), 3, Duration::from_millis(80));
+    driver.sleep(&c, Duration::from_millis(85));
+    assert!(!c.has("sub-only"));
+
+    // 3. Promoting a NO_TTL entry to timed via touch_with_ttl after clear()
+    // also syncs the phase-locked tick and expires within <= 5ms.
+    c.clear();
+    driver.sleep(&c, Duration::from_millis(1500));
+    c.set_with_ttl("touched".into(), 4, NO_TTL);
+    assert!(!c.inner.shards[0].has_timed.load(Ordering::Acquire));
+    let touch_base = ms.load(Ordering::Acquire);
+    assert!(c.touch_with_ttl("touched", Duration::from_millis(1200)));
+    assert!(c.inner.shards[0].has_timed.load(Ordering::Acquire));
+
+    driver.sleep(&c, Duration::from_millis(1205));
+    assert!(!c.has("touched"));
+    let got2 = expired_at.load(Ordering::Acquire);
+    let want2 = touch_base + 1200;
+    assert!(
+        got2 >= want2 && got2 <= want2 + 5,
+        "touched expired at {got2}ms, want within [{want2}, {}]ms",
+        want2 + 5
+    );
+}
+
+#[test]
+fn test_lazy_slots_overflow_promotion() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(4)
+        .build_with_mock_clock(clock);
+
+    // Insert only an overflow entry (> 4s): slots stay unallocated until promotion.
+    c.set_with_ttl("far".into(), 1, Duration::from_secs(7));
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(
+            state.wheel.slots.is_empty(),
+            "expected slots to stay unallocated when only overflow entries exist"
+        );
+    }
+
+    // After revolution at 4s, overflow promotes into lazily-allocated slots,
+    // and entry expires at 7s.
+    driver.sleep(&c, Duration::from_millis(7010));
+    assert!(!c.has("far"));
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert_eq!(state.wheel.slots.len(), 4);
+    }
+}
+
+#[test]
+fn test_nottl_overwrite_and_set_nx_lazy_clock() {
+    let (clock, ms) = Clock::mock();
+    let reasons: Arc<Mutex<Vec<EvictReason>>> = Arc::new(Mutex::new(Vec::new()));
+    let reasons_cb = Arc::clone(&reasons);
+
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(16)
+        .on_evict(move |_k, _v, r| {
+            reasons_cb.lock().unwrap().push(r);
+        })
+        .build_with_mock_clock(clock.clone());
+
+    // Overwrite a live TTL entry with NO_TTL -> Replaced.
+    c.set_with_ttl("k".into(), 1, Duration::from_secs(5));
+    c.set_with_ttl("k".into(), 2, NO_TTL);
+
+    // Overwrite a NO_TTL entry with NO_TTL -> Replaced (no clock needed).
+    c.set_with_ttl("k".into(), 3, NO_TTL);
+
+    // set_nx_with_ttl(NO_TTL) on a live NO_TTL key -> false.
+    assert!(!c.set_nx_with_ttl("k".into(), 4, NO_TTL));
+
+    // set_nx(NO_TTL) & set(NO_TTL) on lazily expired entries directly on a shard -> Expired.
+    let start_ms = clock.now_ms();
+    let reasons_cb2 = Arc::clone(&reasons);
+    let s = Shard::<String, i32>::new(
+        clock,
+        &Config::default(),
+        0,
+        Some(Arc::new(move |_k, _v, r| {
+            reasons_cb2.lock().unwrap().push(r);
+        })),
+        start_ms,
+    );
+    s.set("exp".into(), 10, Expiry::After(Duration::from_secs(1)));
+    ms.fetch_add(1100, Ordering::AcqRel);
+    assert!(s.set_nx("exp".into(), 20, NO_TTL).0);
+
+    s.set("exp2".into(), 30, Expiry::After(Duration::from_secs(1)));
+    ms.fetch_add(1100, Ordering::AcqRel);
+    s.set("exp2".into(), 40, NO_TTL);
+
+    assert_eq!(
+        reasons.lock().unwrap().as_slice(),
+        &[
+            EvictReason::Replaced,
+            EvictReason::Replaced,
+            EvictReason::Expired,
+            EvictReason::Expired,
+        ]
+    );
+}
+
+#[test]
+fn test_notify_early_pruning() {
+    let (clock, _ms) = Clock::mock();
+    let start_ms = clock.now_ms();
+    let s = Shard::<String, i32>::new(clock, &Config::default(), 0, None, start_ms);
+
+    // First sub-second insert sets next_early_ms and returns Some(fire_ms).
+    let first = s.set("a".into(), 1, Expiry::After(Duration::from_millis(100)));
+    assert!(first.is_some());
+
+    // Later or equal sub-second inserts must be pruned (return None).
+    assert!(
+        s.set("b".into(), 2, Expiry::After(Duration::from_millis(200)))
+            .is_none()
+    );
+    assert!(
+        s.set("c".into(), 3, Expiry::After(Duration::from_millis(100)))
+            .is_none()
+    );
+
+    // Strictly earlier sub-second insert tightens next_early_ms and returns Some.
+    let tighter = s.set("d".into(), 4, Expiry::After(Duration::from_millis(20)));
+    assert!(tighter.is_some());
+    assert!(tighter.unwrap() < first.unwrap());
+
+    // Subsequent looser insert is pruned again.
+    assert!(
+        s.set("e".into(), 5, Expiry::After(Duration::from_millis(50)))
+            .is_none()
+    );
+}
+
+#[test]
+fn test_cache_inner_and_shard_128b_isolation() {
+    use std::mem::{align_of, offset_of, size_of};
+
+    assert!(align_of::<Shard<usize, usize>>() >= 128);
+    assert!(size_of::<Shard<usize, usize>>().is_multiple_of(128));
+    assert!(align_of::<WakeupState>() >= 128);
+    assert!(size_of::<WakeupState>().is_multiple_of(128));
+    assert!(align_of::<CacheInner<usize, usize>>() >= 128);
+
+    let wake_start = offset_of!(CacheInner<usize, usize>, wakeup);
+    let wake_end = wake_start + size_of::<WakeupState>();
+    assert_eq!(wake_start % 128, 0);
+
+    // Hot read-only fields must not share any 128-byte cache line with `wakeup`.
+    for hot_off in [
+        offset_of!(CacheInner<usize, usize>, hasher),
+        offset_of!(CacheInner<usize, usize>, shards),
+        offset_of!(CacheInner<usize, usize>, mask),
+        offset_of!(CacheInner<usize, usize>, closed),
+    ] {
+        assert!(
+            hot_off < wake_start || hot_off >= wake_end,
+            "hot field at offset {hot_off} overlaps wakeup cache line [{wake_start}, {wake_end})"
+        );
+    }
 }
