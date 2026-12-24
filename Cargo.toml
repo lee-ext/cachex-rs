@@ -2,7 +2,9 @@
 name = "cachex"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
+readme = "README.md"
 description = "A lightweight, zero-dependency, generic in-memory TTL cache and keyed delayed-task wheel for Rust."
 repository = "https://github.com/lee-ext/cachex-rs"
 keywords = ["cache", "ttl", "time-wheel", "concurrent", "delayed-task"]
