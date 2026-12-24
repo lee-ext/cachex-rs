@@ -1518,3 +1518,141 @@ fn test_cache_inner_and_shard_128b_isolation() {
         );
     }
 }
+
+#[test]
+fn test_wheel_to_sub_promotion_updates_flag_and_reuses_sub_slot() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(16)
+        .build_with_mock_clock(clock);
+
+    // Lands in 1s wheel slot 1 (bucket 1).
+    c.set_with_ttl("k".into(), 0, Duration::from_millis(1250));
+    let ver_before = c.inner.shards[0].state.read().unwrap().items["k"].version;
+    assert_ne!(ver_before & (1u64 << 63), 0, "expected IN_WHEEL_FLAG");
+    assert_eq!(ver_before & (1u64 << 62), 0);
+
+    // Advance 1s so the 1s wheel promotes "k" into the 5ms sub-wheel.
+    driver.sleep(&c, Duration::from_secs(1));
+    let ver_promoted = c.inner.shards[0].state.read().unwrap().items["k"].version;
+    assert_eq!(ver_promoted & (1u64 << 63), 0, "expected IN_WHEEL_FLAG cleared");
+    assert_ne!(
+        ver_promoted & (1u64 << 62),
+        0,
+        "expected IN_SUB_WHEEL_FLAG set after promotion"
+    );
+    assert_eq!(ver_promoted & !(3u64 << 62), ver_before & !(3u64 << 62));
+
+    // Repeated same-sub-slot overwrites & touches must reuse the promoted slot
+    // without growing zombies in sub_slots.
+    for i in 1..=100 {
+        c.set_with_ttl("k".into(), i, Duration::from_millis(250));
+        assert!(c.touch_with_ttl("k", Duration::from_millis(250)));
+    }
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert_eq!(state.items["k"].version, ver_promoted);
+        let total_sub_items: usize = state.wheel.sub_slots.iter().map(|s| s.len()).sum();
+        assert_eq!(total_sub_items, 1, "expected zero zombie buildup after promotion");
+    }
+
+    // Entry still expires accurately at 1250ms (<= 5ms error).
+    driver.sleep(&c, Duration::from_millis(255));
+    assert_eq!(c.get("k"), None);
+    assert_eq!(c.len(), 0);
+}
+
+#[test]
+fn test_overflow_promotion_updates_flags_reuses_slots_and_drops_zombies() {
+    // 1. Live overflow entry promoted to 1s wheel gets IN_WHEEL_FLAG and reuses its 1s slot.
+    {
+        let (clock, ms) = Clock::mock();
+        let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+        let c = Cache::<String, i32>::builder()
+            .shards(1)
+            .wheel_size(4)
+            .build_with_mock_clock(clock);
+
+        c.set_with_ttl("far".into(), 0, Duration::from_secs(7));
+        let ver_overflow = c.inner.shards[0].state.read().unwrap().items["far"].version;
+        assert_eq!(ver_overflow & (3u64 << 62), 0, "overflow has no tier flags");
+
+        // Advance to revolution at 4s: "far" promotes from overflow into 1s wheel slot.
+        driver.sleep(&c, Duration::from_secs(4));
+        let ver_wheel = c.inner.shards[0].state.read().unwrap().items["far"].version;
+        assert_ne!(
+            ver_wheel & (1u64 << 63),
+            0,
+            "expected IN_WHEEL_FLAG after overflow -> wheel promotion"
+        );
+
+        // Overwrite/touch within the same 1s bucket (3s remaining -> bucket 7) reuses slot.
+        for i in 1..=50 {
+            c.set_with_ttl("far".into(), i, Duration::from_secs(3));
+            assert!(c.touch_with_ttl("far", Duration::from_secs(3)));
+        }
+        {
+            let state = c.inner.shards[0].state.read().unwrap();
+            assert_eq!(state.items["far"].version, ver_wheel);
+            let total_wheel_items: usize = state.wheel.slots.iter().map(|s| s.len()).sum();
+            assert_eq!(total_wheel_items, 1);
+        }
+
+        driver.sleep(&c, Duration::from_millis(3010));
+        assert_eq!(c.get("far"), None);
+        assert_eq!(c.len(), 0);
+    }
+
+    // 2. Deleted/overwritten zombie in overflow is dropped during promote_overflow
+    // without allocating 1s wheel slots.
+    {
+        let (clock, ms) = Clock::mock();
+        let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+        let c = Cache::<String, i32>::builder()
+            .shards(1)
+            .wheel_size(4)
+            .build_with_mock_clock(clock);
+
+        c.set_with_ttl("ghost".into(), 1, Duration::from_secs(7));
+        c.delete("ghost");
+
+        driver.sleep(&c, Duration::from_secs(4));
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(state.wheel.overflow.is_empty());
+        assert!(
+            state.wheel.slots.is_empty(),
+            "expected dead overflow zombie not to allocate 1s wheel slots"
+        );
+    }
+}
+
+#[test]
+fn test_busy_shard_pre_sorts_overflow_near_revolution() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .wheel_size(20)
+        .build_with_mock_clock(clock);
+
+    // Unsorted overflow entries (> 20s).
+    c.set_with_ttl("o3".into(), 3, Duration::from_secs(120));
+    c.set_with_ttl("o1".into(), 1, Duration::from_secs(40));
+    c.set_with_ttl("o2".into(), 2, Duration::from_secs(80));
+
+    // Keep every single 1s tick busy (did_work == true) from t=1..=15s.
+    for s in 1..=15 {
+        c.set_with_ttl(format!("busy-{s}"), s, Duration::from_secs(s as u64));
+    }
+
+    // Advance into the pre-revolution window (ticks_until_rev <= 10 at t=11s).
+    driver.sleep(&c, Duration::from_secs(12));
+
+    let state = c.inner.shards[0].state.read().unwrap();
+    assert!(
+        state.wheel.overflow_sorted,
+        "expected busy shard to pre-sort overflow off-lock inside pre-revolution window"
+    );
+}

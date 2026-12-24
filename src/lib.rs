@@ -3,15 +3,17 @@
 //!
 //! Each [`Cache`] partitions keys across power-of-two shards using `RandomState`
 //! hashing, protected by per-shard `std::sync::RwLock` with 128-byte cache-line
-//! alignment for scalable concurrent reads and minimal contention. A single
+//! isolation for scalable concurrent reads and minimal contention. A single
 //! adaptive background OS thread drives every shard's 3-tier time wheel
-//! (5ms bitset sub-wheel + fixed 1s wheel + off-lock pre-sorted overflow) with
-//! `<= 5ms` precision and zero in-lock sorting on the hot paths.
+//! (5ms bitset sub-wheel + fixed 1s wheel + off-lock pre-sorted overflow with
+//! an in-lock revolution fallback) with zero sorting on the sub-wheel and 1s
+//! wheel hot paths. Actual callback latency depends on OS scheduling, lock
+//! contention, and callback load.
 //!
 //! Configure [`CacheBuilder::on_evict`] to receive owned `(key, value, reason)`
 //! notifications outside shard locks (with an optional bounded batch worker pool
-//! via [`CacheBuilder::evict_workers`]). Plain caches without `on_evict` skip
-//! all eviction tracking and incur zero callback overhead.
+//! via [`CacheBuilder::evict_workers`]). Even without `on_evict`, values needing
+//! destruction are dropped outside shard locks.
 
 mod cache;
 mod config;

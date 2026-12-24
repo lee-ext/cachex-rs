@@ -594,8 +594,8 @@ where
             }
             let ShardState { items, wheel, .. } = &mut *state;
 
-            let did_work = wheel.advance(now.get(), |key, version| {
-                let Some(cur) = items.get(key) else {
+            let did_work = wheel.advance(now.get(), |key, version, target_tier| {
+                let Some(cur) = items.get_mut(key) else {
                     return SlotOutcome::Stale;
                 };
                 if cur.version != version {
@@ -614,12 +614,19 @@ where
                         });
                     }
                     SlotOutcome::Expired
+                } else if let Some(tier) = target_tier {
+                    let new_ver = with_tier_flag(cur.version, tier);
+                    cur.version = new_ver;
+                    SlotOutcome::Promote {
+                        expire_at: exp.get(),
+                        version: new_ver,
+                    }
                 } else {
-                    SlotOutcome::Promote(exp.get())
+                    SlotOutcome::Stale
                 }
             });
 
-            if !did_work && wheel.should_pre_sort_overflow() {
+            if wheel.should_pre_sort_overflow(did_work) {
                 sort_job = Some(wheel.take_overflow_for_sort());
             }
             self.next_early_ms
@@ -696,14 +703,22 @@ fn ensure_timed_locked<K>(wheel: &mut TimeWheel<K>, has_timed: &AtomicBool, now:
 }
 
 #[inline]
+fn with_tier_flag(version: u64, tier: ScheduleTier) -> u64 {
+    let flags = match tier {
+        ScheduleTier::Wheel => IN_WHEEL_FLAG,
+        ScheduleTier::Sub => IN_SUB_WHEEL_FLAG,
+        ScheduleTier::Overflow => 0,
+    };
+    (version & !VERSION_FLAGS_MASK) | flags
+}
+
+#[inline]
 fn next_version(counter: &mut u64, tier: Option<ScheduleTier>) -> u64 {
     *counter = counter.wrapping_add(1);
-    let flags = match tier {
-        Some(ScheduleTier::Wheel) => IN_WHEEL_FLAG,
-        Some(ScheduleTier::Sub) => IN_SUB_WHEEL_FLAG,
-        Some(ScheduleTier::Overflow) | None => 0,
-    };
-    (*counter & !VERSION_FLAGS_MASK) | flags
+    match tier {
+        Some(t) => with_tier_flag(*counter, t),
+        None => *counter & !VERSION_FLAGS_MASK,
+    }
 }
 
 fn replace_occupied_timed<K, V>(

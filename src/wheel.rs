@@ -21,8 +21,9 @@ pub(crate) enum SlotOutcome {
     Stale,
     /// Entry had `now >= expire_at` and was removed.
     Expired,
-    /// Entry is still live (`expire_at > now`) and should promote into `sub_slots`.
-    Promote(u64),
+    /// Entry is still live (`expire_at > now`) and should promote into the
+    /// requested target tier using the updated `version` (with refreshed tier flag).
+    Promote { expire_at: u64, version: u64 },
 }
 
 pub(crate) struct WheelItem<K> {
@@ -266,27 +267,31 @@ impl<K> TimeWheel<K> {
 
     /// Advances the 1s wheel up to `now`:
     /// 1. Drains all remaining sub-slots of the finishing 1s bucket (all `<= now`).
-    /// 2. Advances `current_tick` and drains each due 1s wheel slot; entries
-    ///    with remaining sub-second TTL promote directly into `sub_slots` in O(1).
-    /// 3. Promotes overflow on revolution boundaries.
+    /// 2. Advances `current_tick` and drains each due 1s wheel slot; live entries
+    ///    with remaining sub-second TTL promote directly into `sub_slots` in O(1)
+    ///    with their version tier flag updated.
+    /// 3. Promotes live overflow entries on revolution boundaries (filtering
+    ///    zombies and updating version tier flags).
     /// 4. Drains any newly promoted sub-slots already due at `now`.
     ///
     /// Returns `true` if any live expiration or promotion occurred.
     pub(crate) fn advance<F>(&mut self, now: u64, mut on_item: F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(&K, u64, Option<ScheduleTier>) -> SlotOutcome,
     {
         if now <= self.start_ms {
             return false;
         }
         let now_tick = (now - self.start_ms) / self.tick_ms;
         if now_tick <= self.current_tick {
-            return self.expire_sub(now, |k, v| matches!(on_item(&k, v), SlotOutcome::Expired));
+            return self.expire_sub(now, |k, v| {
+                matches!(on_item(&k, v, None), SlotOutcome::Expired)
+            });
         }
 
         // Drain all remaining sub-slots from the finishing 1s bucket before shifting base_ms.
         let mut did_work = self.drain_sub_up_to(SUB_WHEEL_SLOTS - 1, &mut |k, v| {
-            matches!(on_item(&k, v), SlotOutcome::Expired)
+            matches!(on_item(&k, v, None), SlotOutcome::Expired)
         });
 
         let n = self.wheel_size as u64;
@@ -317,7 +322,9 @@ impl<K> TimeWheel<K> {
             }
         }
 
-        if self.expire_sub(now, |k, v| matches!(on_item(&k, v), SlotOutcome::Expired)) {
+        if self.expire_sub(now, |k, v| {
+            matches!(on_item(&k, v, None), SlotOutcome::Expired)
+        }) {
             did_work = true;
         }
         did_work
@@ -325,7 +332,7 @@ impl<K> TimeWheel<K> {
 
     fn drain_slot<F>(&mut self, idx: usize, on_item: &mut F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(&K, u64, Option<ScheduleTier>) -> SlotOutcome,
     {
         let base_ms = self.base_ms();
         let slot = &mut self.slots[idx];
@@ -338,11 +345,12 @@ impl<K> TimeWheel<K> {
         // Main 1s slots sit idle for an entire wheel revolution (default 1h);
         // release their Vec buffers immediately upon drain while keeping small
         // buffer reuse for high-frequency 5ms sub-slots.
-        for item in std::mem::take(slot) {
-            match on_item(&item.key, item.version) {
+        for mut item in std::mem::take(slot) {
+            match on_item(&item.key, item.version, Some(ScheduleTier::Sub)) {
                 SlotOutcome::Stale => {}
                 SlotOutcome::Expired => did_work = true,
-                SlotOutcome::Promote(expire_at) => {
+                SlotOutcome::Promote { expire_at, version } => {
+                    item.version = version;
                     push_sub_slot(sub_slots, sub_mask, base_ms, expire_at, item);
                     did_work = true;
                 }
@@ -351,16 +359,24 @@ impl<K> TimeWheel<K> {
         did_work
     }
 
-    /// Reports whether an idle wheel tick should detach and pre-sort `overflow`
-    /// outside the shard lock.
-    pub(crate) fn should_pre_sort_overflow(&self) -> bool {
+    /// Reports whether this wheel tick should detach and pre-sort `overflow`
+    /// outside the shard lock:
+    /// - Always triggers inside `PRE_SORT_WINDOW_TICKS` before revolution (even
+    ///   when `did_work` is true) so busy shards avoid in-lock revolution sorts.
+    /// - Otherwise triggers on idle ticks (`!did_work`) after `PRE_SORT_COOLDOWN_TICKS`.
+    pub(crate) fn should_pre_sort_overflow(&self, did_work: bool) -> bool {
         if self.overflow_sorted || self.overflow.is_empty() {
             return false;
         }
         let n = self.wheel_size as u64;
         let ticks_until_rev = n - (self.current_tick % n);
-        ticks_until_rev <= PRE_SORT_WINDOW_TICKS
-            || self.current_tick.saturating_sub(self.last_overflow_sort_tick)
+        if ticks_until_rev <= PRE_SORT_WINDOW_TICKS {
+            return true;
+        }
+        !did_work
+            && self
+                .current_tick
+                .saturating_sub(self.last_overflow_sort_tick)
                 >= PRE_SORT_COOLDOWN_TICKS
     }
 
@@ -403,7 +419,7 @@ impl<K> TimeWheel<K> {
 
     fn promote_overflow<F>(&mut self, now: u64, on_item: &mut F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(&K, u64, Option<ScheduleTier>) -> SlotOutcome,
     {
         if self.overflow.is_empty() {
             return false;
@@ -442,33 +458,39 @@ impl<K> TimeWheel<K> {
 
         for item in self.overflow.drain(cut..) {
             if item.expire_at <= now {
-                if matches!(on_item(&item.key, item.version), SlotOutcome::Expired) {
+                if matches!(on_item(&item.key, item.version, None), SlotOutcome::Expired) {
                     did_work = true;
                 }
                 continue;
             }
             let b = item.expire_at.saturating_sub(start_ms) / tick_ms;
-            if b <= current_tick {
-                push_sub_slot(
-                    sub_slots,
-                    sub_mask,
-                    base_ms,
-                    item.expire_at,
-                    WheelItem {
+            let target_tier = if b <= current_tick {
+                ScheduleTier::Sub
+            } else {
+                ScheduleTier::Wheel
+            };
+            match on_item(&item.key, item.version, Some(target_tier)) {
+                SlotOutcome::Stale => {}
+                SlotOutcome::Expired => did_work = true,
+                SlotOutcome::Promote { expire_at, version } => {
+                    let wheel_item = WheelItem {
                         key: item.key,
-                        version: item.version,
-                    },
-                );
-                did_work = true;
-                continue;
+                        version,
+                    };
+                    match target_tier {
+                        ScheduleTier::Sub => {
+                            push_sub_slot(sub_slots, sub_mask, base_ms, expire_at, wheel_item);
+                        }
+                        ScheduleTier::Wheel => {
+                            ensure_slots(slots, wheel_size);
+                            let idx = (b % n) as usize;
+                            slots[idx].push(wheel_item);
+                        }
+                        ScheduleTier::Overflow => unreachable!(),
+                    }
+                    did_work = true;
+                }
             }
-            ensure_slots(slots, wheel_size);
-            let idx = (b % n) as usize;
-            slots[idx].push(WheelItem {
-                key: item.key,
-                version: item.version,
-            });
-            did_work = true;
         }
 
         self.shrink_overflow_if_empty();
