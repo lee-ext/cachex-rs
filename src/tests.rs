@@ -193,6 +193,7 @@ fn test_lazy_expiration_before_tick() {
         "k".into(),
         "v".into(),
         Expiry::After(Duration::from_millis(500)),
+        |_| {},
     );
     assert_eq!(
         s.get_with("k", Clone::clone).map(|(v, _)| v),
@@ -807,6 +808,7 @@ fn test_take_transfers_ownership_without_on_evict() {
         "exp".into(),
         "stale".into(),
         Expiry::After(Duration::from_secs(1)),
+        |_| {},
     );
     ms.fetch_add(1100, Ordering::AcqRel);
 
@@ -1262,13 +1264,23 @@ fn test_nottl_overwrite_and_set_nx_lazy_clock() {
         })),
         start_ms,
     );
-    s.set("exp".into(), 10, Expiry::After(Duration::from_secs(1)));
+    s.set(
+        "exp".into(),
+        10,
+        Expiry::After(Duration::from_secs(1)),
+        |_| {},
+    );
     ms.fetch_add(1100, Ordering::AcqRel);
-    assert!(s.set_nx("exp".into(), 20, NO_TTL).0);
+    assert!(s.set_nx("exp".into(), 20, NO_TTL, |_| {}));
 
-    s.set("exp2".into(), 30, Expiry::After(Duration::from_secs(1)));
+    s.set(
+        "exp2".into(),
+        30,
+        Expiry::After(Duration::from_secs(1)),
+        |_| {},
+    );
     ms.fetch_add(1100, Ordering::AcqRel);
-    s.set("exp2".into(), 40, NO_TTL);
+    s.set("exp2".into(), 40, NO_TTL, |_| {});
 
     assert_eq!(
         reasons.lock().unwrap().as_slice(),
@@ -1287,30 +1299,196 @@ fn test_notify_early_pruning() {
     let start_ms = clock.now_ms();
     let s = Shard::<String, i32>::new(clock, &Config::default(), 0, None, start_ms);
 
-    // First sub-second insert sets next_early_ms and returns Some(fire_ms).
-    let first = s.set("a".into(), 1, Expiry::After(Duration::from_millis(100)));
+    let set_capture = |k: &str, v: i32, ttl_ms: u64| {
+        let mut fired = None;
+        s.set(
+            k.into(),
+            v,
+            Expiry::After(Duration::from_millis(ttl_ms)),
+            |fire| fired = Some(fire),
+        );
+        fired
+    };
+
+    // First sub-second insert sets next_early_ms and triggers notify.
+    let first = set_capture("a", 1, 100);
     assert!(first.is_some());
 
-    // Later or equal sub-second inserts must be pruned (return None).
-    assert!(
-        s.set("b".into(), 2, Expiry::After(Duration::from_millis(200)))
-            .is_none()
-    );
-    assert!(
-        s.set("c".into(), 3, Expiry::After(Duration::from_millis(100)))
-            .is_none()
-    );
+    // Later or equal sub-second inserts must be pruned.
+    assert!(set_capture("b", 2, 200).is_none());
+    assert!(set_capture("c", 3, 100).is_none());
 
-    // Strictly earlier sub-second insert tightens next_early_ms and returns Some.
-    let tighter = s.set("d".into(), 4, Expiry::After(Duration::from_millis(20)));
+    // Strictly earlier sub-second insert tightens next_early_ms and triggers notify.
+    let tighter = set_capture("d", 4, 20);
     assert!(tighter.is_some());
     assert!(tighter.unwrap() < first.unwrap());
 
     // Subsequent looser insert is pruned again.
-    assert!(
-        s.set("e".into(), 5, Expiry::After(Duration::from_millis(50)))
-            .is_none()
+    assert!(set_capture("e", 5, 50).is_none());
+}
+
+#[test]
+fn test_early_wakeup_runs_before_old_value_callback_and_drop() {
+    // 1. Overwrite (set), capacity eviction (set), and set_nx capacity eviction
+    // must all invoke notify BEFORE on_evict.
+    let (clock, _ms) = Clock::mock();
+    let start_ms = clock.now_ms();
+    let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_cb = Arc::clone(&order);
+    let s = Shard::<String, i32>::new(
+        clock.clone(),
+        &Config::default(),
+        1,
+        Some(Arc::new(move |_k, _v, reason| {
+            let tag = match reason {
+                EvictReason::Replaced => "evict:replaced",
+                EvictReason::Expired => "evict:expired",
+                EvictReason::Capacity => "evict:capacity",
+                _ => "evict:other",
+            };
+            order_cb.lock().unwrap().push(tag);
+        })),
+        start_ms,
     );
+
+    // 1a. set overwriting NO_TTL with 100ms TTL -> notify before Replaced.
+    s.set("k".into(), 1, NO_TTL, |_| {});
+    s.set(
+        "k".into(),
+        2,
+        Expiry::After(Duration::from_millis(100)),
+        |_| order.lock().unwrap().push("notify"),
+    );
+    assert_eq!(order.lock().unwrap().as_slice(), &["notify", "evict:replaced"]);
+    order.lock().unwrap().clear();
+
+    // 1b. set triggering capacity eviction with tighter 50ms TTL -> notify before Capacity.
+    s.set(
+        "k2".into(),
+        3,
+        Expiry::After(Duration::from_millis(50)),
+        |_| order.lock().unwrap().push("notify"),
+    );
+    assert_eq!(order.lock().unwrap().as_slice(), &["notify", "evict:capacity"]);
+    order.lock().unwrap().clear();
+
+    // 1c. set_nx triggering capacity eviction on a NO_TTL victim with a 20ms TTL
+    // -> notify before Capacity.
+    s.clear(EvictReason::Deleted);
+    order.lock().unwrap().clear();
+    s.set("k3".into(), 4, NO_TTL, |_| {});
+    assert!(s.set_nx(
+        "k4".into(),
+        5,
+        Expiry::After(Duration::from_millis(20)),
+        |_| order.lock().unwrap().push("notify"),
+    ));
+    assert_eq!(
+        order.lock().unwrap().as_slice(),
+        &["notify", "evict:capacity"]
+    );
+
+    // 2. Plain cache without on_evict: notify must also run BEFORE old value's Drop.
+    struct DropProbe(Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("drop");
+        }
+    }
+
+    let drop_order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let s_plain = Shard::<String, DropProbe>::new(clock, &Config::default(), 0, None, start_ms);
+    s_plain.set("p".into(), DropProbe(Arc::clone(&drop_order)), NO_TTL, |_| {});
+    s_plain.set(
+        "p".into(),
+        DropProbe(Arc::clone(&drop_order)),
+        Expiry::After(Duration::from_millis(20)),
+        |_| drop_order.lock().unwrap().push("notify"),
+    );
+    assert_eq!(drop_order.lock().unwrap().as_slice(), &["notify", "drop"]);
+}
+
+#[test]
+fn test_slow_or_panicking_replace_callback_does_not_delay_early_wakeup() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    // 1. Slow Replaced callback (100ms sleep) must not delay the 20ms expiration wakeup.
+    {
+        let (tx, rx) = mpsc::channel();
+        let c = Cache::<String, i32>::builder()
+            .shards(1)
+            .evict_workers(1)
+            .on_evict(move |key, _val, reason| match reason {
+                EvictReason::Replaced => thread::sleep(Duration::from_millis(100)),
+                EvictReason::Expired => {
+                    let _ = tx.send((key, Instant::now()));
+                }
+                _ => {}
+            })
+            .build();
+
+        c.set_with_ttl("k".into(), 1, NO_TTL);
+        let start = Instant::now();
+        // Run the replacing set in another thread so we can measure when Expired fires
+        // while Replaced is still sleeping for 100ms.
+        let c_ref = &c;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                c_ref.set_with_ttl("k".into(), 2, Duration::from_millis(20));
+            });
+            let (key, fired_at) = rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("expected 20ms task to expire without waiting for 100ms Replaced callback");
+            assert_eq!(key, "k");
+            assert!(
+                fired_at.duration_since(start) < Duration::from_millis(90),
+                "20ms expiration was delayed by slow Replaced callback: {:?}",
+                fired_at.duration_since(start)
+            );
+        });
+    }
+
+    // 2. Panicking Replaced callback (caught by caller) must not lose the early
+    // wakeup for either the newly inserted 20ms key or a subsequent 50ms key on the same shard.
+    {
+        let (tx, rx) = mpsc::channel();
+        let c = Cache::<String, i32>::builder()
+            .shards(1)
+            .evict_workers(1)
+            .on_evict(move |key, _val, reason| match reason {
+                EvictReason::Replaced => panic!("replaced callback boom"),
+                EvictReason::Expired => {
+                    let _ = tx.send((key, Instant::now()));
+                }
+                _ => {}
+            })
+            .build();
+
+        c.set_with_ttl("k1".into(), 1, NO_TTL);
+        let start = Instant::now();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                c.set_with_ttl("k1".into(), 2, Duration::from_millis(20));
+            }))
+            .is_err()
+        );
+        c.set_with_ttl("k2".into(), 3, Duration::from_millis(50));
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (key, fired_at) = rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("expected both 20ms and 50ms keys to expire well before 1s wheel tick");
+            let elapsed = fired_at.duration_since(start);
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "key {key} delayed until 1s wheel tick after Replaced panic: {elapsed:?}"
+            );
+            seen.push(key);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec!["k1".to_string(), "k2".to_string()]);
+    }
 }
 
 #[test]

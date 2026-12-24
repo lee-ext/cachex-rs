@@ -145,23 +145,31 @@ where
         None
     }
 
-    /// Stores `(key, value, ttl)` and returns `Some(fire_ms)` if the entry
-    /// strictly tightened this shard's earliest 5ms sub-wheel wakeup.
+    /// Stores `(key, value, ttl)` and invokes `notify(fire_ms)` immediately
+    /// after releasing the shard write lock—before any old-value `on_evict`
+    /// callback or `Drop`—when the entry strictly tightened this shard's
+    /// earliest 5ms sub-wheel wakeup.
     #[inline]
-    pub(crate) fn set(&self, key: K, value: V, ttl: Expiry) -> Option<NonZeroU64> {
+    pub(crate) fn set(&self, key: K, value: V, ttl: Expiry, notify: impl FnOnce(NonZeroU64)) {
         if ttl.is_immediate_expire() {
             self.delete(&key);
-            return None;
+            return;
         }
-        self.set_inner(key, value, ttl, false).1
+        self.set_inner(key, value, ttl, false, notify);
     }
 
     #[inline]
-    pub(crate) fn set_nx(&self, key: K, value: V, ttl: Expiry) -> (bool, Option<NonZeroU64>) {
+    pub(crate) fn set_nx(
+        &self,
+        key: K,
+        value: V,
+        ttl: Expiry,
+        notify: impl FnOnce(NonZeroU64),
+    ) -> bool {
         if ttl.is_immediate_expire() {
-            return (false, None);
+            return false;
         }
-        self.set_inner(key, value, ttl, true)
+        self.set_inner(key, value, ttl, true, notify)
     }
 
     fn set_inner(
@@ -170,7 +178,8 @@ where
         value: V,
         ttl: Expiry,
         only_if_absent: bool,
-    ) -> (bool, Option<NonZeroU64>) {
+        notify: impl FnOnce(NonZeroU64),
+    ) -> bool {
         let has_evict = self.on_evict.is_some();
         // Declared outside the lock guard so heavy `V` destructors always run
         // outside the shard write lock even when `on_evict` is not configured.
@@ -181,7 +190,7 @@ where
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if state.closed {
-                return (false, None);
+                return false;
             }
             // Read the monotonic clock inside the write lock so lock-wait time
             // does not eat into short TTLs, while still deferring clock reads
@@ -208,7 +217,7 @@ where
                             .expire_at
                             .is_some_and(|exp| now.unwrap_or_else(|| self.clock.now_ms()) >= exp);
                     if only_if_absent && !expired {
-                        return (false, None);
+                        return false;
                     }
                     let (old_val, early_ms, added_overflow) = match ttl {
                         Expiry::Never => {
@@ -280,10 +289,16 @@ where
             }
         }
 
+        // Wake the scheduler before running any user `on_evict` callback or
+        // dropping the old value so a slow or panicking callback/Drop cannot
+        // delay or cancel the early wakeup already recorded in `next_early_ms`.
+        if let Some(fire) = notify_early {
+            notify(fire);
+        }
         if let (Some(cb), Some(ev)) = (&self.on_evict, evicted) {
             cb(ev.key, ev.value, ev.reason);
         }
-        (true, notify_early)
+        true
     }
 
     pub(crate) fn touch<Q>(&self, key: &Q, ttl: Expiry) -> (bool, Option<NonZeroU64>)

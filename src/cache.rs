@@ -434,9 +434,7 @@ where
             return;
         }
         let shard = self.shard_for(&key);
-        if let Some(early) = shard.set(key, value, ttl.into()) {
-            self.notify_early(early);
-        }
+        shard.set(key, value, ttl.into(), |early| self.notify_early(early));
     }
 
     /// Stores `key` with `value` using the default TTL only if `key` is not
@@ -459,11 +457,7 @@ where
             return false;
         }
         let shard = self.shard_for(&key);
-        let (stored, early) = shard.set_nx(key, value, ttl.into());
-        if let Some(fire) = early {
-            self.notify_early(fire);
-        }
-        stored
+        shard.set_nx(key, value, ttl.into(), |fire| self.notify_early(fire))
     }
 
     /// Renews the expiration of an existing live `key` using the default TTL
