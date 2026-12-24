@@ -1,15 +1,15 @@
 # cachex (Rust)
 
-`cachex` is a lightweight, **zero-dependency**, generic in-memory TTL cache and keyed delayed-task wheel for Rust, faithfully ported from [lee-ext/cachex](https://github.com/lee-ext/cachex).
+`cachex` is a lightweight, **zero-dependency**, generic in-memory TTL cache and keyed delayed-task wheel for Rust.
 
 ## Why No `tokio` Dependency?
 
 `cachex` intentionally uses **zero dependencies** (`std` only) and does **not** depend on `tokio`:
 
 1. **Pure in-memory critical sections**: Shard operations (`get`, `set`, `set_nx`, `touch`, `take`, `delete`) take tens of nanoseconds and never cross `.await` points. Tokio's own documentation explicitly recommends synchronous `std::sync::RwLock` over `tokio::sync::RwLock` for short in-memory locks.
-2. **Runtime-agnostic**: `Cache<K, V>` and `EvictCache<K, V>` are `Send + Sync` and work identically in synchronous Rust, `tokio`, `axum`, `tonic`, `actix-web`, `smol`, and CLI tools—just wrap in `Arc` and call directly without `.await` overhead.
+2. **Runtime-agnostic**: `Cache<K, V>` is `Send + Sync` and works identically in synchronous Rust, `tokio`, `axum`, `tonic`, `actix-web`, `smol`, and CLI tools—just wrap in `Arc` and call directly without `.await` overhead.
 3. **Single adaptive background OS thread**: One sleeping `std::thread` with `Condvar::wait_timeout` drives every shard on a fixed 1-second wheel tick and wakes early on the exact occupied 5ms sub-wheel slot (`u64::trailing_zeros` in O(1)), avoiding per-shard threads and avoiding `Drop` panics outside an async runtime.
-4. **Non-blocking async worker pools**: Eviction callbacks run on the dedicated background thread (or an optional bounded batch worker pool via `.evict_workers(n)`) rather than Tokio's worker pool; to trigger async work from `on_evict`, simply send a message over a `tokio::sync::mpsc::UnboundedSender` or call `tokio::runtime::Handle::spawn`.
+4. **Non-blocking async worker pools**: Eviction callbacks run on the dedicated background thread (or an optional bounded batch worker pool via `.evict_workers(n)`) rather than Tokio's worker pool; to trigger async work from `on_evict`, capture a `tokio::sync::mpsc::UnboundedSender` or `tokio::runtime::Handle` once in the closure passed to `.on_evict(...)`.
 
 ## Design
 
@@ -22,7 +22,7 @@
   - Versioned entries (`version: u64`) avoid O(N) removal scans, with automatic zombie compaction and lazy expiration on read.
 - **Monotonic Clock**: Expiration timestamps are stored as `Option<NonZeroU64>` millisecond offsets from `Instant::now()` (8 bytes via niche optimization, `None` for `NO_TTL`), immune to wall-clock / NTP jumps.
 - **Optional Bounded Capacity**: `.max_entries(n)` uses 5-key sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Compile-Time Resource Cleanup (`EvictCache<K, V>`) & `take`**: Plain `Cache<K, V>` uses zero-sized `NoEvict` (`const ENABLED: bool = false`) so eviction tracking is completely eliminated at compile time. Use `EvictCache<K, V>` (`Cache<K, V, CallEvictable>`) when `V: Evictable` for pure static dispatch to `V::on_evict(reason)` outside shard locks (exactly once per entry), with an optional bounded batch worker pool via `.evict_workers(n)` for burst expirations. `take(&key)` atomically removes and transfers ownership back without invoking `on_evict`.
+- **Unified Resource Cleanup (`.on_evict`) & `take`**: Register a single `.on_evict(|key, value, reason| ...)` callback on `CacheBuilder` to receive owned `(K, V, EvictReason)` outside shard locks (exactly once per entry, with an optional bounded batch worker pool via `.evict_workers(n)`). Use `take(&key)` to atomically remove and reclaim ownership without triggering `on_evict`. Plain caches without `.on_evict` skip all eviction tracking.
 
 ## Quick Start
 
@@ -56,29 +56,26 @@ fn main() {
 }
 ```
 
-## Keyed Delayed Tasks (`EvictCache` + `EvictFunc` + `take`)
+## Keyed Delayed Tasks (`Cache<K, ()>` / `Cache<K, Payload>` + `.on_evict` + `take`)
 
-Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, zero in-lock sorting, no tick interval to configure), `EvictCache<K, EvictFunc>` doubles as a lightweight keyed delayed-task scheduler:
+Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, zero in-lock sorting, no tick interval to configure), `Cache<K, ()>` (0-byte value) or `Cache<K, Payload>` with `.on_evict(...)` doubles as a lightweight keyed delayed-task scheduler with zero per-task closure allocations:
 
 ```rust
 use std::time::Duration;
-use cachex::{EvictCache, EvictFunc, EvictReason};
+use cachex::{Cache, EvictReason};
 
-let tasks = EvictCache::<String, EvictFunc>::builder()
+let tasks = Cache::<String, ()>::builder()
     .wheel_size(600)   // 10m 1s-slot wheel; longer delays use overflow
     .evict_workers(4)  // optional bounded batch worker pool for burst expirations
+    .on_evict(|msg_id, (), reason| {
+        if reason == EvictReason::Expired {
+            println!("ACK timeout for {msg_id}");
+        }
+    })
     .build();
 
 // Schedule a delayed task (e.g., message ACK timeout).
-tasks.set_with_ttl(
-    "ack:msg-1001".into(),
-    EvictFunc::new(|reason| {
-        if reason == EvictReason::Expired {
-            println!("ACK timeout for msg-1001");
-        }
-    }),
-    Duration::from_secs(5),
-);
+tasks.set_with_ttl("ack:msg-1001".into(), (), Duration::from_secs(5));
 
 // Reschedule / debounce without allocating a new timer.
 tasks.touch_with_ttl("ack:msg-1001", Duration::from_secs(10));
@@ -87,7 +84,7 @@ tasks.touch_with_ttl("ack:msg-1001", Duration::from_secs(10));
 tasks.take("ack:msg-1001");
 ```
 
-> **Warning**: Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `on_evict` / `EvictFunc` — push slow work to an async queue / worker thread, and enable `.evict_workers(n)` when thousands of tasks may expire simultaneously.
+> **Warning**: Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `on_evict` — push slow work to an async queue / worker thread, and enable `.evict_workers(n)` when thousands of tasks may expire simultaneously.
 
 ## Running Tests & Benchmarks
 

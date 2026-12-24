@@ -42,7 +42,7 @@ impl From<Duration> for Expiry {
     }
 }
 
-/// Configuration for building a [`Cache`](crate::Cache) or [`EvictCache`](crate::EvictCache).
+/// Configuration for building a [`Cache`](crate::Cache).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Config {
     pub(crate) shards: usize,

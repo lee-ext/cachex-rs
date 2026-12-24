@@ -38,8 +38,8 @@ pub(crate) struct ExpireItem<K> {
 
 /// 3-tier time wheel for a single shard with zero in-lock sorting on the
 /// sub-second and 1s hot paths:
-/// 1. `sub_slots`: 201 × 5ms sub-wheel slots covering `[0..1000ms]` with a
-///    256-bit occupancy bitset (`[u64; 4]`) for O(1) insert and O(1)
+/// 1. `sub_slots`: lazily allocated 201 × 5ms sub-wheel slots covering `[0..1000ms]`
+///    with a 256-bit occupancy bitset (`[u64; 4]`) for O(1) insert and O(1)
 ///    `trailing_zeros` next-wakeup lookup (`<= 5ms` precision, zero sorting).
 /// 2. `slots`: fixed 1s floor-indexed wheel slots for medium-term TTLs (up to
 ///    `wheel_size` seconds). On slot drain, live entries with remaining
@@ -49,6 +49,8 @@ pub(crate) struct ExpireItem<K> {
 ///    during idle ticks).
 pub(crate) struct TimeWheel<K> {
     pub(crate) slots: Vec<Vec<WheelItem<K>>>,
+    /// Lazily allocated on first sub-second entry so caches using only `NO_TTL`
+    /// or whole-second TTLs incur zero sub-wheel memory overhead.
     pub(crate) sub_slots: Box<[Vec<WheelItem<K>>]>,
     pub(crate) sub_mask: [u64; 4],
     pub(crate) tick_ms: u64,
@@ -67,13 +69,9 @@ impl<K> TimeWheel<K> {
         for _ in 0..wheel_size {
             slots.push(Vec::new());
         }
-        let mut sub_slots = Vec::with_capacity(SUB_WHEEL_SLOTS);
-        for _ in 0..SUB_WHEEL_SLOTS {
-            sub_slots.push(Vec::new());
-        }
         Self {
             slots,
-            sub_slots: sub_slots.into_boxed_slice(),
+            sub_slots: Box::default(),
             sub_mask: [0; 4],
             tick_ms: tick_ms.max(1),
             start_ms,
@@ -98,22 +96,13 @@ impl<K> TimeWheel<K> {
 
     #[inline]
     pub(crate) fn sub_index(&self, expire_at: u64) -> usize {
-        let offset = expire_at.saturating_sub(self.base_ms());
-        if offset == 0 {
-            return 0;
-        }
-        (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
+        sub_index_for(self.base_ms(), expire_at)
     }
 
     #[inline]
     pub(crate) fn sub_fire_ms(&self, sub_idx: usize) -> u64 {
         self.base_ms()
             .saturating_add((sub_idx as u64).saturating_mul(SUB_TICK_MS))
-    }
-
-    #[inline]
-    fn set_sub_bit(&mut self, idx: usize) {
-        self.sub_mask[idx >> 6] |= 1u64 << (idx & 63);
     }
 
     #[inline]
@@ -153,8 +142,14 @@ impl<K> TimeWheel<K> {
     ) -> Option<NonZeroU64> {
         match tier {
             ScheduleTier::Sub => {
-                let sub_idx = self.sub_index(expire_at);
-                self.add_sub(sub_idx, key, version);
+                let base_ms = self.base_ms();
+                let sub_idx = push_sub_slot(
+                    &mut self.sub_slots,
+                    &mut self.sub_mask,
+                    base_ms,
+                    expire_at,
+                    WheelItem { key, version },
+                );
                 NonZeroU64::new(self.sub_fire_ms(sub_idx))
             }
             ScheduleTier::Wheel => {
@@ -174,12 +169,6 @@ impl<K> TimeWheel<K> {
         }
     }
 
-    #[inline]
-    fn add_sub(&mut self, sub_idx: usize, key: K, version: u64) {
-        self.sub_slots[sub_idx].push(WheelItem { key, version });
-        self.set_sub_bit(sub_idx);
-    }
-
     /// Returns the earliest scheduled 5ms sub-slot fire timestamp in O(1)
     /// using `trailing_zeros()`, or `0` if no sub-slots are occupied.
     #[inline]
@@ -194,10 +183,10 @@ impl<K> TimeWheel<K> {
     }
 
     /// Drains all occupied sub-slots with index `<= max_sub` (inclusive) using
-    /// the bitset. Returns `true` if any live expiration occurred.
+    /// the bitset, passing owned `key` to `on_expire` for single-lookup removal.
     fn drain_sub_up_to<F>(&mut self, max_sub: usize, on_expire: &mut F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(K, u64) -> bool,
     {
         let max_sub = max_sub.min(SUB_WHEEL_SLOTS - 1);
         let max_word = max_sub >> 6;
@@ -228,7 +217,7 @@ impl<K> TimeWheel<K> {
 
     fn drain_sub_slot<F>(&mut self, sub_idx: usize, on_expire: &mut F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(K, u64) -> bool,
     {
         self.clear_sub_bit(sub_idx);
         let slot = &mut self.sub_slots[sub_idx];
@@ -237,7 +226,7 @@ impl<K> TimeWheel<K> {
         }
         let mut did_work = false;
         for item in slot.drain(..) {
-            if matches!(on_expire(&item.key, item.version), SlotOutcome::Expired) {
+            if on_expire(item.key, item.version) {
                 did_work = true;
             }
         }
@@ -247,10 +236,11 @@ impl<K> TimeWheel<K> {
         did_work
     }
 
-    /// Drains all 5ms sub-slots due at or before `now`.
+    /// Drains all 5ms sub-slots due at or before `now`, passing owned `key` to
+    /// `on_expire` so callers can remove via a single `HashMap::entry` lookup.
     pub(crate) fn expire_sub<F>(&mut self, now: u64, mut on_expire: F) -> bool
     where
-        F: FnMut(&K, u64) -> SlotOutcome,
+        F: FnMut(K, u64) -> bool,
     {
         let base = self.base_ms();
         if now < base {
@@ -277,11 +267,13 @@ impl<K> TimeWheel<K> {
         }
         let now_tick = (now - self.start_ms) / self.tick_ms;
         if now_tick <= self.current_tick {
-            return self.expire_sub(now, on_item);
+            return self.expire_sub(now, |k, v| matches!(on_item(&k, v), SlotOutcome::Expired));
         }
 
         // Drain all remaining sub-slots from the finishing 1s bucket before shifting base_ms.
-        let mut did_work = self.drain_sub_up_to(SUB_WHEEL_SLOTS - 1, &mut on_item);
+        let mut did_work = self.drain_sub_up_to(SUB_WHEEL_SLOTS - 1, &mut |k, v| {
+            matches!(on_item(&k, v), SlotOutcome::Expired)
+        });
 
         let n = self.slots.len() as u64;
         if now_tick - self.current_tick >= n {
@@ -307,7 +299,7 @@ impl<K> TimeWheel<K> {
             }
         }
 
-        if self.expire_sub(now, on_item) {
+        if self.expire_sub(now, |k, v| matches!(on_item(&k, v), SlotOutcome::Expired)) {
             did_work = true;
         }
         did_work
@@ -330,14 +322,7 @@ impl<K> TimeWheel<K> {
                 SlotOutcome::Stale => {}
                 SlotOutcome::Expired => did_work = true,
                 SlotOutcome::Promote(expire_at) => {
-                    let offset = expire_at.saturating_sub(base_ms);
-                    let sub_idx = if offset == 0 {
-                        0
-                    } else {
-                        (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
-                    };
-                    sub_slots[sub_idx].push(item);
-                    sub_mask[sub_idx >> 6] |= 1u64 << (sub_idx & 63);
+                    push_sub_slot(sub_slots, sub_mask, base_ms, expire_at, item);
                     did_work = true;
                 }
             }
@@ -445,17 +430,16 @@ impl<K> TimeWheel<K> {
             }
             let b = item.expire_at.saturating_sub(start_ms) / tick_ms;
             if b <= current_tick {
-                let offset = item.expire_at.saturating_sub(base_ms);
-                let sub_idx = if offset == 0 {
-                    0
-                } else {
-                    (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
-                };
-                sub_slots[sub_idx].push(WheelItem {
-                    key: item.key,
-                    version: item.version,
-                });
-                sub_mask[sub_idx >> 6] |= 1u64 << (sub_idx & 63);
+                push_sub_slot(
+                    sub_slots,
+                    sub_mask,
+                    base_ms,
+                    item.expire_at,
+                    WheelItem {
+                        key: item.key,
+                        version: item.version,
+                    },
+                );
                 did_work = true;
                 continue;
             }
@@ -521,6 +505,36 @@ impl<K> TimeWheel<K> {
         self.last_overflow_sort_tick = 0;
         self.epoch_gen = self.epoch_gen.wrapping_add(1);
     }
+}
+
+#[inline]
+fn sub_index_for(base_ms: u64, expire_at: u64) -> usize {
+    let offset = expire_at.saturating_sub(base_ms);
+    if offset == 0 {
+        return 0;
+    }
+    (offset.div_ceil(SUB_TICK_MS) as usize).min(SUB_WHEEL_SLOTS - 1)
+}
+
+#[inline]
+fn push_sub_slot<K>(
+    sub_slots: &mut Box<[Vec<WheelItem<K>>]>,
+    sub_mask: &mut [u64; 4],
+    base_ms: u64,
+    expire_at: u64,
+    item: WheelItem<K>,
+) -> usize {
+    if sub_slots.is_empty() {
+        let mut slots = Vec::with_capacity(SUB_WHEEL_SLOTS);
+        for _ in 0..SUB_WHEEL_SLOTS {
+            slots.push(Vec::new());
+        }
+        *sub_slots = slots.into_boxed_slice();
+    }
+    let sub_idx = sub_index_for(base_ms, expire_at);
+    sub_slots[sub_idx].push(item);
+    sub_mask[sub_idx >> 6] |= 1u64 << (sub_idx & 63);
+    sub_idx
 }
 
 /// Sorts `ExpireItem` slices in descending `expire_at` order so the earliest

@@ -1,18 +1,14 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cache::AdaptiveScheduler;
 use crate::config::{Config, FIXED_TICK_MS};
-use crate::evict::NoEvict;
 use crate::shard::{Clock, Shard};
 use crate::wheel::{ScheduleTier, TimeWheel};
-use crate::{
-    Cache, CallEvictable, EvictCache, EvictFunc, EvictPolicy, EvictReason, Evictable, Expiry,
-    NO_TTL,
-};
+use crate::{Cache, EvictReason, Expiry, NO_TTL};
 
 /// Deterministic driver over a mock millisecond clock that executes the exact
 /// same [`AdaptiveScheduler`] logic as the live background thread.
@@ -29,10 +25,9 @@ impl MockDriver {
         }
     }
 
-    fn sleep<K, V, P>(&mut self, cache: &Cache<K, V, P>, delta: Duration)
+    fn sleep<K, V>(&mut self, cache: &Cache<K, V>, delta: Duration)
     where
         K: Eq + std::hash::Hash + Clone,
-        P: EvictPolicy<V>,
     {
         let start = self.clock_ms.load(Ordering::Acquire);
         let delta_ms = delta.as_millis() as u64;
@@ -48,8 +43,8 @@ impl MockDriver {
             return;
         }
 
-        // First compute the immediate next scheduled wakeup at current mock time
-        // (picking up any `near` entries inserted since the last step).
+        // Compute the immediate next scheduled wakeup at current mock time
+        // (picking up any sub-wheel entries inserted since the last step).
         let Some(mut next_fire) =
             self.scheduler
                 .step(&cache.inner, cache.inner.clock.now_ms(), &mut evict_buf)
@@ -57,7 +52,7 @@ impl MockDriver {
             return;
         };
 
-        // Note: `Clock::now_ms()` returns `clock_ms + 1` (NonZeroU64), so
+        // `Clock::now_ms()` returns `clock_ms + 1` (NonZeroU64), so
         // `target_now_ms = target + 1`.
         let target_now_ms = target.saturating_add(1);
         while next_fire <= target_now_ms {
@@ -72,7 +67,6 @@ impl MockDriver {
                 return;
             };
             if fire <= next_fire {
-                // Ensure forward progress if fire == current time.
                 if fire == next_fire && next_fire == target_now_ms {
                     break;
                 }
@@ -192,14 +186,17 @@ fn test_composite_struct_key() {
 #[test]
 fn test_lazy_expiration_before_tick() {
     let (clock, ms) = Clock::mock();
-    let s = Shard::<String, String, NoEvict>::new(clock, &Config::default(), 0, NoEvict);
+    let s = Shard::<String, String>::new(clock, &Config::default(), 0, None);
 
     s.set(
         "k".into(),
         "v".into(),
         Expiry::After(Duration::from_millis(500)),
     );
-    assert_eq!(s.get_with("k", Clone::clone).map(|(v, _)| v), Some("v".into()));
+    assert_eq!(
+        s.get_with("k", Clone::clone).map(|(v, _)| v),
+        Some("v".into())
+    );
 
     // Advance past TTL without running any background tick.
     ms.fetch_add(500, Ordering::AcqRel);
@@ -211,11 +208,6 @@ fn test_lazy_expiration_before_tick() {
 fn test_sub_tick_precision_within_5ms() {
     let (clock, ms) = Clock::mock();
     let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
-    // 10s wheel window: tests near (<1s), wheel (1..10s), and overflow (>10s).
-    let c = EvictCache::<String, EvictFunc>::builder()
-        .shards(4)
-        .wheel_size(10)
-        .build_with_mock_clock(clock);
 
     let ttls = [
         Duration::from_millis(20),
@@ -223,22 +215,29 @@ fn test_sub_tick_precision_within_5ms() {
         Duration::from_millis(350),
         Duration::from_millis(1250),
         Duration::from_millis(3250),
-        Duration::from_millis(12350), // overflow -> wheel -> near
+        Duration::from_millis(12350), // overflow -> wheel -> sub-wheel
     ];
 
-    let fired_at: Vec<Arc<AtomicU64>> = (0..ttls.len()).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let fired_at: Arc<Vec<AtomicU64>> =
+        Arc::new((0..ttls.len()).map(|_| AtomicU64::new(0)).collect());
+    let fired_ref = Arc::clone(&fired_at);
+    let clock_ref = Arc::clone(&ms);
+
+    // 10s wheel window: tests sub-wheel (<1s), wheel (1..10s), and overflow (>10s)
+    // using zero-byte values `()` or index payload with a single cache-level on_evict.
+    let c = Cache::<String, usize>::builder()
+        .shards(4)
+        .wheel_size(10)
+        .on_evict(move |key, idx, reason| {
+            if reason == EvictReason::Expired {
+                assert_eq!(key, format!("k-{idx}"));
+                fired_ref[idx].store(clock_ref.load(Ordering::Acquire), Ordering::Release);
+            }
+        })
+        .build_with_mock_clock(clock);
+
     for (i, &ttl) in ttls.iter().enumerate() {
-        let slot = Arc::clone(&fired_at[i]);
-        let clock_ref = Arc::clone(&ms);
-        c.set_with_ttl(
-            format!("k-{i}"),
-            EvictFunc::new(move |reason| {
-                if reason == EvictReason::Expired {
-                    slot.store(clock_ref.load(Ordering::Acquire), Ordering::Release);
-                }
-            }),
-            ttl,
-        );
+        c.set_with_ttl(format!("k-{i}"), i, ttl);
     }
 
     driver.sleep(&c, Duration::from_secs(13));
@@ -259,26 +258,25 @@ fn test_sub_tick_precision_within_5ms() {
 fn test_burst_short_ttls_coalesced_within_5ms() {
     let (clock, ms) = Clock::mock();
     let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
-    let c = EvictCache::<usize, EvictFunc>::builder()
-        .shards(8)
-        .wheel_size(16)
-        .build_with_mock_clock(clock);
 
     const COUNT: usize = 200;
-    let fired_at: Vec<Arc<AtomicU64>> = (0..COUNT).map(|_| Arc::new(AtomicU64::new(0))).collect();
-    for (i, slot_arc) in fired_at.iter().enumerate() {
-        let slot = Arc::clone(slot_arc);
-        let clock_ref = Arc::clone(&ms);
-        let ttl = Duration::from_millis((i + 1) as u64);
-        c.set_with_ttl(
-            i,
-            EvictFunc::new(move |reason| {
-                if reason == EvictReason::Expired {
-                    slot.store(clock_ref.load(Ordering::Acquire), Ordering::Release);
-                }
-            }),
-            ttl,
-        );
+    let fired_at: Arc<Vec<AtomicU64>> = Arc::new((0..COUNT).map(|_| AtomicU64::new(0)).collect());
+    let fired_ref = Arc::clone(&fired_at);
+    let clock_ref = Arc::clone(&ms);
+
+    // Zero-byte value `()` keyed delayed-task wheel.
+    let c = Cache::<usize, ()>::builder()
+        .shards(8)
+        .wheel_size(16)
+        .on_evict(move |key, (), reason| {
+            if reason == EvictReason::Expired {
+                fired_ref[key].store(clock_ref.load(Ordering::Acquire), Ordering::Release);
+            }
+        })
+        .build_with_mock_clock(clock);
+
+    for i in 0..COUNT {
+        c.set_with_ttl(i, (), Duration::from_millis((i + 1) as u64));
     }
 
     driver.sleep(&c, Duration::from_millis(250));
@@ -666,189 +664,167 @@ fn test_overflow_shrink_on_empty() {
     assert_eq!(state.wheel.overflow.capacity(), 0);
 }
 
-#[derive(Clone)]
-struct TrackedResource {
-    calls: Arc<AtomicI32>,
-    reason: Arc<AtomicI32>,
-}
-
-impl TrackedResource {
-    fn new() -> Self {
-        Self {
-            calls: Arc::new(AtomicI32::new(0)),
-            reason: Arc::new(AtomicI32::new(0)),
-        }
-    }
-
-    fn calls(&self) -> i32 {
-        self.calls.load(Ordering::Acquire)
-    }
-
-    fn reason(&self) -> i32 {
-        self.reason.load(Ordering::Acquire)
-    }
-}
-
-impl Evictable for TrackedResource {
-    fn on_evict(self, reason: EvictReason) {
-        self.calls.fetch_add(1, Ordering::AcqRel);
-        self.reason.store(reason as i32, Ordering::Release);
-    }
-}
-
 #[test]
-fn test_evictable_reasons() {
+fn test_on_evict_reasons_and_owned_kv() {
     let (clock, ms) = Clock::mock();
     let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
-    let c = EvictCache::<String, TrackedResource>::builder()
+    let events: Arc<Mutex<Vec<(String, String, EvictReason)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let c = Cache::<String, String>::builder()
         .shards(1)
         .wheel_size(60)
         .max_entries(3)
+        .on_evict(move |key, value, reason| {
+            events_cb.lock().unwrap().push((key, value, reason));
+        })
         .build_with_mock_clock(clock);
 
-    let r_replaced = TrackedResource::new();
-    let r_deleted = TrackedResource::new();
-    let r_expired = TrackedResource::new();
-    let r_closed = TrackedResource::new();
-
     // 1. Replaced
-    c.set_with_ttl("k1".into(), r_replaced.clone(), Duration::from_secs(60));
-    c.set_with_ttl("k1".into(), r_deleted.clone(), Duration::from_secs(60));
-    assert_eq!(r_replaced.calls(), 1);
-    assert_eq!(r_replaced.reason(), EvictReason::Replaced as i32);
+    c.set_with_ttl("k1".into(), "v-replaced".into(), Duration::from_secs(60));
+    c.set_with_ttl("k1".into(), "v-deleted".into(), Duration::from_secs(60));
+    assert_eq!(
+        events.lock().unwrap().pop(),
+        Some(("k1".into(), "v-replaced".into(), EvictReason::Replaced))
+    );
 
     // 2. Deleted
     c.delete("k1");
-    assert_eq!(r_deleted.calls(), 1);
-    assert_eq!(r_deleted.reason(), EvictReason::Deleted as i32);
+    assert_eq!(
+        events.lock().unwrap().pop(),
+        Some(("k1".into(), "v-deleted".into(), EvictReason::Deleted))
+    );
 
     // 3. Expired (proactive wheel tick)
-    c.set_with_ttl("exp".into(), r_expired.clone(), Duration::from_secs(2));
+    c.set_with_ttl("exp".into(), "v-expired".into(), Duration::from_secs(2));
     driver.sleep(&c, Duration::from_millis(2010));
-    assert_eq!(r_expired.calls(), 1);
-    assert_eq!(r_expired.reason(), EvictReason::Expired as i32);
+    assert_eq!(
+        events.lock().unwrap().pop(),
+        Some(("exp".into(), "v-expired".into(), EvictReason::Expired))
+    );
 
     // 4. Capacity (max_entries = 3)
-    let cap_items: Vec<TrackedResource> = (0..4).map(|_| TrackedResource::new()).collect();
-    for (idx, item) in cap_items.iter().enumerate() {
-        c.set_with_ttl(format!("c{idx}"), item.clone(), Duration::from_secs(60));
+    for idx in 0..4 {
+        c.set_with_ttl(
+            format!("c{idx}"),
+            format!("val-{idx}"),
+            Duration::from_secs(60),
+        );
     }
-    let cap_evicted = cap_items
-        .iter()
-        .filter(|i| i.calls() == 1 && i.reason() == EvictReason::Capacity as i32)
-        .count();
-    assert_eq!(cap_evicted, 1);
+    let cap_ev = events.lock().unwrap().pop().expect("expected 1 capacity eviction");
+    assert_eq!(cap_ev.2, EvictReason::Capacity);
+    assert!(cap_ev.0.starts_with('c'));
+    assert!(cap_ev.1.starts_with("val-"));
 
-    // 5. Closed
+    // 5. Closed (drains remaining live entries on close, idempotent)
     c.clear();
-    c.set_with_ttl("stay".into(), r_closed.clone(), NO_TTL);
+    events.lock().unwrap().clear();
+    c.set_with_ttl("stay".into(), "v-closed".into(), NO_TTL);
     c.close();
-    assert_eq!(r_closed.calls(), 1);
-    assert_eq!(r_closed.reason(), EvictReason::Closed as i32);
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("stay".into(), "v-closed".into(), EvictReason::Closed)]
+    );
 
     // Calling close again must not double-evict.
     c.close();
-    assert_eq!(r_closed.calls(), 1);
+    assert_eq!(events.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn test_evictable_reentrant_no_deadlock() {
+fn test_on_evict_reentrant_no_deadlock() {
     let (clock, ms) = Clock::mock();
     let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let calls = Arc::new(AtomicI32::new(0));
+    let cache_slot: Arc<OnceLock<Arc<Cache<String, i32>>>> = Arc::new(OnceLock::new());
+
+    let slot_cb = Arc::clone(&cache_slot);
+    let calls_cb = Arc::clone(&calls);
     let c = Arc::new(
-        EvictCache::<String, EvictFunc>::builder()
+        Cache::<String, i32>::builder()
             .shards(1)
             .wheel_size(16)
+            .on_evict(move |key, val, reason| {
+                if reason == EvictReason::Expired && key == "k" {
+                    assert_eq!(val, 42);
+                    calls_cb.fetch_add(1, Ordering::AcqRel);
+                    // Re-enter Cache methods from inside on_evict; must never deadlock.
+                    let cache = slot_cb.get().unwrap();
+                    let _ = cache.len();
+                    let _ = cache.has("other");
+                    cache.set_with_ttl("reborn".into(), 99, Duration::from_secs(60));
+                }
+            })
             .build_with_mock_clock(clock),
     );
+    let _ = cache_slot.set(Arc::clone(&c));
 
-    let c2 = Arc::clone(&c);
-    let calls2 = Arc::clone(&calls);
-    c.set_with_ttl(
-        "k".into(),
-        EvictFunc::new(move |_reason| {
-            calls2.fetch_add(1, Ordering::AcqRel);
-            // Re-enter Cache methods from inside on_evict; must never deadlock.
-            let _ = c2.len();
-            let _ = c2.has("other");
-            c2.set_with_ttl("reborn".into(), EvictFunc::new(|_| {}), Duration::from_secs(60));
-        }),
-        Duration::from_millis(1500),
-    );
-
+    c.set_with_ttl("k".into(), 42, Duration::from_millis(1500));
     driver.sleep(&c, Duration::from_millis(1510));
+
     assert_eq!(calls.load(Ordering::Acquire), 1);
-    assert!(c.has("reborn"));
-}
-
-#[test]
-fn test_evict_func_with_mpsc_sender() {
-    let (clock, ms) = Clock::mock();
-    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
-    let c = EvictCache::<String, EvictFunc>::builder()
-        .shards(1)
-        .wheel_size(16)
-        .default_ttl(Duration::from_millis(250))
-        .build_with_mock_clock(clock);
-
-    // Verify Send + !Sync types like mpsc::Sender can be captured in EvictFunc.
-    let (tx, rx) = std::sync::mpsc::channel();
-    c.set(
-        "fn".into(),
-        EvictFunc::new(move |reason| {
-            let _ = tx.send(reason);
-        }),
-    );
-
-    driver.sleep(&c, Duration::from_millis(260));
-    assert_eq!(rx.try_recv(), Ok(EvictReason::Expired));
+    assert_eq!(c.get("reborn"), Some(99));
 }
 
 #[test]
 fn test_take_transfers_ownership_without_on_evict() {
     let (clock, ms) = Clock::mock();
-    let c = EvictCache::<String, TrackedResource>::builder()
+    let events: Arc<Mutex<Vec<(String, String, EvictReason)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let c = Cache::<String, String>::builder()
         .shards(1)
         .wheel_size(16)
+        .on_evict(move |k, v, r| {
+            events_cb.lock().unwrap().push((k, v, r));
+        })
         .build_with_mock_clock(clock.clone());
 
-    let live = TrackedResource::new();
-    c.set_with_ttl("live".into(), live.clone(), Duration::from_secs(60));
+    c.set_with_ttl("live".into(), "payload".into(), Duration::from_secs(60));
 
-    let got = c.take("live");
-    assert!(got.is_some());
-    assert_eq!(live.calls(), 0);
+    assert_eq!(c.take("live"), Some("payload".into()));
+    assert!(events.lock().unwrap().is_empty());
     assert!(!c.has("live"));
     assert!(c.take("live").is_none());
 
     // Take on a lazily expired entry directly (before background tick) returns
-    // None and fires EvictReason::Expired once.
-    let s = Shard::<String, TrackedResource, CallEvictable>::new(
+    // None and fires EvictReason::Expired once with owned (key, value).
+    let shard_events: Arc<Mutex<Vec<(String, String, EvictReason)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let shard_cb = Arc::clone(&shard_events);
+    let s = Shard::<String, String>::new(
         clock,
         &Config::default(),
         0,
-        CallEvictable,
+        Some(Arc::new(move |k, v, r| {
+            shard_cb.lock().unwrap().push((k, v, r));
+        })),
     );
-    let expired = TrackedResource::new();
     s.set(
         "exp".into(),
-        expired.clone(),
+        "stale".into(),
         Expiry::After(Duration::from_secs(1)),
     );
     ms.fetch_add(1100, Ordering::AcqRel);
 
     assert!(s.take("exp").is_none());
-    assert_eq!(expired.calls(), 1);
-    assert_eq!(expired.reason(), EvictReason::Expired as i32);
+    assert_eq!(
+        shard_events.lock().unwrap().as_slice(),
+        &[("exp".into(), "stale".into(), EvictReason::Expired)]
+    );
 }
 
 #[test]
 fn test_concurrent_close_prevents_orphan_entries() {
+    let evicted = Arc::new(AtomicI32::new(0));
+    let evicted_cb = Arc::clone(&evicted);
     let c = Arc::new(
-        EvictCache::<i32, TrackedResource>::builder()
+        Cache::<i32, i32>::builder()
             .shards(8)
             .default_ttl(Duration::from_secs(60))
+            .on_evict(move |_k, _v, _r| {
+                evicted_cb.fetch_add(1, Ordering::AcqRel);
+            })
             .build(),
     );
 
@@ -857,7 +833,7 @@ fn test_concurrent_close_prevents_orphan_entries() {
         let cache = Arc::clone(&c);
         handles.push(thread::spawn(move || {
             for i in 0..500 {
-                cache.set(g * 1000 + i, TrackedResource::new());
+                cache.set(g * 1000 + i, i);
             }
         }));
     }
@@ -882,24 +858,24 @@ fn test_concurrent_close_prevents_orphan_entries() {
 #[test]
 fn test_real_time_adaptive_early_wakeup_expiration() {
     let (tx, rx) = std::sync::mpsc::channel();
-    // Notice: no tick_interval configured — fixed 1s wheel wakes up early in ~50ms!
-    let c = EvictCache::<String, EvictFunc>::builder()
+    let tx = Mutex::new(tx);
+
+    // Fixed 1s wheel wakes up early in ~50ms via the 5ms bitset sub-wheel.
+    let c = Cache::<String, ()>::builder()
         .shards(4)
         .wheel_size(64)
+        .on_evict(move |key, (), reason| {
+            let _ = tx.lock().unwrap().send((key, reason, Instant::now()));
+        })
         .build();
 
     let start = Instant::now();
-    c.set_with_ttl(
-        "ack:1".into(),
-        EvictFunc::new(move |reason| {
-            let _ = tx.send((reason, Instant::now()));
-        }),
-        Duration::from_millis(50),
-    );
+    c.set_with_ttl("ack:1".into(), (), Duration::from_millis(50));
 
-    let (reason, fired) = rx
+    let (key, reason, fired) = rx
         .recv_timeout(Duration::from_secs(1))
         .expect("expected adaptive early wakeup to expire entry well before 1s");
+    assert_eq!(key, "ack:1");
     assert_eq!(reason, EvictReason::Expired);
     let elapsed = fired.duration_since(start);
     assert!(
@@ -907,24 +883,6 @@ fn test_real_time_adaptive_early_wakeup_expiration() {
         "expected sub-second adaptive wakeup around 50ms, got {elapsed:?}"
     );
     assert_eq!(c.len(), 0);
-}
-
-#[test]
-fn test_plain_cache_does_not_invoke_evictable_and_policies_are_zst() {
-    assert_eq!(std::mem::size_of::<NoEvict>(), 0);
-    assert_eq!(std::mem::size_of::<CallEvictable>(), 0);
-
-    let c = Cache::<String, TrackedResource>::builder()
-        .shards(4)
-        .default_ttl(NO_TTL)
-        .build();
-
-    let res = TrackedResource::new();
-    c.set("k".into(), res.clone());
-    c.delete("k");
-    c.close();
-
-    assert_eq!(res.calls(), 0);
 }
 
 #[test]
@@ -1010,42 +968,36 @@ fn test_off_lock_overflow_sort_merge_and_clear() {
 
 #[test]
 fn test_evict_workers_burst_and_close() {
-    let c = EvictCache::<usize, EvictFunc>::builder()
+    const TOTAL: usize = 600;
+    let expired_count = Arc::new(AtomicI32::new(0));
+    let second_fired = Arc::new(AtomicBool::new(false));
+    let counter_cb = Arc::clone(&expired_count);
+    let second_cb = Arc::clone(&second_fired);
+
+    let c = Cache::<usize, ()>::builder()
         .shards(4)
         .wheel_size(16)
         .evict_workers(4)
-        .build();
-
-    const TOTAL: usize = 600;
-    let expired_count = Arc::new(AtomicI32::new(0));
-    for i in 0..TOTAL {
-        let counter = Arc::clone(&expired_count);
-        c.set_with_ttl(
-            i,
-            EvictFunc::new(move |reason| {
-                if reason == EvictReason::Expired {
+        .on_evict(move |key, (), reason| {
+            if reason == EvictReason::Expired {
+                if key == TOTAL + 1 {
+                    second_cb.store(true, Ordering::Release);
+                } else {
                     // Simulate moderately slow callback work.
                     thread::sleep(Duration::from_micros(200));
-                    counter.fetch_add(1, Ordering::AcqRel);
+                    counter_cb.fetch_add(1, Ordering::AcqRel);
                 }
-            }),
-            Duration::from_millis(40),
-        );
+            }
+        })
+        .build();
+
+    for i in 0..TOTAL {
+        c.set_with_ttl(i, (), Duration::from_millis(40));
     }
 
     // A later key at 70ms should still expire out of the cache promptly even
     // while workers execute the 40ms burst callbacks concurrently.
-    let second_fired = Arc::new(AtomicBool::new(false));
-    let second_flag = Arc::clone(&second_fired);
-    c.set_with_ttl(
-        TOTAL + 1,
-        EvictFunc::new(move |reason| {
-            if reason == EvictReason::Expired {
-                second_flag.store(true, Ordering::Release);
-            }
-        }),
-        Duration::from_millis(70),
-    );
+    c.set_with_ttl(TOTAL + 1, (), Duration::from_millis(70));
 
     // Wait until the 70ms key is expired out of the cache (must finish well before 1s).
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -1064,4 +1016,55 @@ fn test_evict_workers_burst_and_close() {
 
     assert_eq!(expired_count.load(Ordering::Acquire), TOTAL as i32);
     assert!(second_fired.load(Ordering::Acquire));
+}
+
+#[test]
+fn test_sub_slots_lazily_allocated_and_plain_drop_outside_lock() {
+    // 1. Plain NO_TTL / whole-second cache must not allocate sub_slots eagerly.
+    let c = Cache::<String, i32>::builder()
+        .shards(1)
+        .default_ttl(NO_TTL)
+        .build();
+    c.set("k".into(), 1);
+    c.set("k".into(), 2);
+    assert_eq!(c.get("k"), Some(2));
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(
+            state.wheel.sub_slots.is_empty(),
+            "expected sub_slots to remain unallocated until a sub-second entry arrives"
+        );
+    }
+
+    // Adding a sub-second entry lazily allocates sub_slots.
+    c.set_with_ttl("sub".into(), 3, Duration::from_millis(50));
+    {
+        let state = c.inner.shards[0].state.read().unwrap();
+        assert!(!state.wheel.sub_slots.is_empty());
+    }
+    c.close();
+
+    // 2. Replacing a value in a plain Cache (no on_evict) must drop the old
+    // value outside the shard write lock (re-entering Cache in Drop must not deadlock).
+    struct ReentrantDrop(Arc<OnceLock<Arc<Cache<String, ReentrantDrop>>>>);
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            if let Some(cache) = self.0.get() {
+                let _ = cache.len();
+            }
+        }
+    }
+
+    let slot: Arc<OnceLock<Arc<Cache<String, ReentrantDrop>>>> = Arc::new(OnceLock::new());
+    let c2 = Arc::new(
+        Cache::<String, ReentrantDrop>::builder()
+            .shards(1)
+            .default_ttl(Duration::from_secs(60))
+            .build(),
+    );
+    let _ = slot.set(Arc::clone(&c2));
+    c2.set("k".into(), ReentrantDrop(Arc::clone(&slot)));
+    c2.set("k".into(), ReentrantDrop(Arc::clone(&slot)));
+    // Break Arc cycle before test ends.
+    c2.clear();
 }

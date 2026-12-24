@@ -1,7 +1,6 @@
 use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hash, RandomState};
-use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
@@ -9,46 +8,34 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::config::{Config, EVICT_WORKER_CHUNK_SIZE, Expiry, FIXED_TICK_MS};
-use crate::evict::{CallEvictable, EvictPolicy, EvictReason, EvictedEntry, NoEvict};
+use crate::evict::{EvictReason, EvictedEntry, OnEvictFn};
 use crate::shard::{Clock, Shard};
 use crate::wheel::SLOT_SHRINK_CAP_THRESHOLD;
 
-/// A [`Cache`] whose values implement [`Evictable`](crate::Evictable).
-///
-/// `V::on_evict` is statically dispatched and invoked outside shard locks
-/// (exactly once per entry) on expiration, capacity eviction, deletion,
-/// replacement, or `close()` / `Drop`. Use [`Cache::take`] to remove an entry
-/// and transfer ownership without invoking `on_evict`.
-pub type EvictCache<K, V> = Cache<K, V, CallEvictable>;
-
-/// Builder for configuring and constructing a [`Cache`] or [`EvictCache`].
-pub struct CacheBuilder<K, V, P = NoEvict> {
+/// Builder for configuring and constructing a [`Cache`].
+pub struct CacheBuilder<K, V> {
     cfg: Config,
-    policy: P,
-    _marker: PhantomData<fn(K, V)>,
+    on_evict: Option<OnEvictFn<K, V>>,
 }
 
-impl<K, V, P: Default> Default for CacheBuilder<K, V, P> {
+impl<K, V> Default for CacheBuilder<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V, P> CacheBuilder<K, V, P> {
+impl<K, V> CacheBuilder<K, V> {
     /// Creates a new builder with default settings:
     /// - `shards`: 32
     /// - `wheel_size`: 3600 (1 hour at fixed 1s tick, paired with a 5ms bitset sub-wheel)
     /// - `max_entries`: 0 (unbounded)
     /// - `default_ttl`: none
+    /// - `on_evict`: none
     /// - `evict_workers`: 0 (synchronous lock-free eviction callbacks)
-    pub fn new() -> Self
-    where
-        P: Default,
-    {
+    pub fn new() -> Self {
         Self {
             cfg: Config::default(),
-            policy: P::default(),
-            _marker: PhantomData,
+            on_evict: None,
         }
     }
 
@@ -90,10 +77,32 @@ impl<K, V, P> CacheBuilder<K, V, P> {
         self
     }
 
+    /// Registers an eviction callback invoked with owned `(key, value, reason)`
+    /// **outside** shard locks (safe to call back into `Cache`) at most once per
+    /// stored entry on expiration, capacity eviction, deletion, replacement, or
+    /// `close()` / `Drop`.
+    ///
+    /// Use [`Cache::take`] to atomically remove and reclaim ownership of a live
+    /// entry without triggering `on_evict`.
+    ///
+    /// # Warning
+    /// Do **not** perform synchronous slow or blocking operations (network I/O,
+    /// RPC calls, database writes, disk flushes) inside `on_evict`, as they will
+    /// stall callers or delay the `<= 5ms` expiration scheduler. Offload slow
+    /// work to an async channel / worker thread, or configure
+    /// [`evict_workers`](Self::evict_workers) for burst expirations.
+    pub fn on_evict<F>(mut self, f: F) -> Self
+    where
+        F: Fn(K, V, EvictReason) + Send + Sync + 'static,
+    {
+        self.on_evict = Some(Arc::new(f));
+        self
+    }
+
     /// Configures a bounded pool of `n` background worker threads to execute
-    /// [`EvictCache`] expiration callbacks concurrently in batches (ignored by
-    /// plain [`Cache`]). Default is `0`, which executes `on_evict` synchronously
-    /// outside shard locks on the expiration thread.
+    /// expiration `on_evict` callbacks concurrently in batches (ignored if
+    /// [`on_evict`](Self::on_evict) is not set). Default is `0`, which executes
+    /// `on_evict` synchronously outside shard locks on the expiration thread.
     ///
     /// Enable this option when large batches of entries may expire simultaneously
     /// so callbacks do not stall the `<= 5ms` expiration scheduler.
@@ -104,23 +113,21 @@ impl<K, V, P> CacheBuilder<K, V, P> {
 
     /// Builds and starts the [`Cache`] with its single adaptive background
     /// expiration thread (and optional eviction worker pool).
-    pub fn build(self) -> Cache<K, V, P>
+    pub fn build(self) -> Cache<K, V>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         V: Send + Sync + 'static,
-        P: EvictPolicy<V>,
     {
-        Cache::from_parts(self.cfg, self.policy, Clock::monotonic(), true)
+        Cache::from_parts(self.cfg, self.on_evict, Clock::monotonic(), true)
     }
 
     #[cfg(test)]
-    pub(crate) fn build_with_mock_clock(self, clock: Clock) -> Cache<K, V, P>
+    pub(crate) fn build_with_mock_clock(self, clock: Clock) -> Cache<K, V>
     where
         K: Eq + Hash + Clone + Send + Sync + 'static,
         V: Send + Sync + 'static,
-        P: EvictPolicy<V>,
     {
-        Cache::from_parts(self.cfg, self.policy, clock, false)
+        Cache::from_parts(self.cfg, self.on_evict, clock, false)
     }
 }
 
@@ -129,19 +136,19 @@ struct WakeState {
     woken: bool,
 }
 
-struct EvictQueueState<V> {
-    batches: VecDeque<Vec<EvictedEntry<V>>>,
+struct EvictQueueState<K, V> {
+    batches: VecDeque<Vec<EvictedEntry<K, V>>>,
     closed: bool,
 }
 
-struct EvictPool<V> {
+struct EvictPool<K, V> {
     cap: usize,
-    state: Mutex<EvictQueueState<V>>,
+    state: Mutex<EvictQueueState<K, V>>,
     not_empty: Condvar,
     not_full: Condvar,
 }
 
-impl<V> EvictPool<V> {
+impl<K, V> EvictPool<K, V> {
     fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
@@ -154,7 +161,7 @@ impl<V> EvictPool<V> {
         }
     }
 
-    fn send(&self, batch: Vec<EvictedEntry<V>>) {
+    fn send(&self, batch: Vec<EvictedEntry<K, V>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.batches.len() >= self.cap && !state.closed {
             state = self
@@ -169,7 +176,7 @@ impl<V> EvictPool<V> {
         self.not_empty.notify_one();
     }
 
-    fn recv(&self) -> Option<Vec<EvictedEntry<V>>> {
+    fn recv(&self) -> Option<Vec<EvictedEntry<K, V>>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(batch) = state.batches.pop_front() {
@@ -194,15 +201,15 @@ impl<V> EvictPool<V> {
     }
 }
 
-pub(crate) struct CacheInner<K, V, P> {
+pub(crate) struct CacheInner<K, V> {
     hasher: RandomState,
-    pub(crate) shards: Box<[Shard<K, V, P>]>,
+    pub(crate) shards: Box<[Shard<K, V>]>,
     mask: u64,
     pub(crate) clock: Clock,
     default_ttl: Option<Expiry>,
-    policy: P,
+    on_evict: Option<OnEvictFn<K, V>>,
     next_wakeup_ms: AtomicU64,
-    evict_pool: Option<Arc<EvictPool<V>>>,
+    evict_pool: Option<Arc<EvictPool<K, V>>>,
     closed: AtomicBool,
     wake_lock: Mutex<WakeState>,
     wake_cvar: Condvar,
@@ -214,41 +221,36 @@ pub(crate) struct CacheInner<K, V, P> {
 /// with a 5ms bitset sub-wheel (`<= 5ms` precision, zero in-lock sorting), and
 /// an off-lock pre-sorted overflow buffer driven by a single background OS thread.
 ///
-/// Plain `Cache<K, V>` uses [`NoEvict`] (zero-sized) and incurs zero eviction
-/// hook overhead. For values that implement [`Evictable`](crate::Evictable) and
-/// require cleanup callbacks, use [`EvictCache<K, V>`].
-///
-/// Dropping `Cache` automatically calls [`close`](Self::close) to stop
-/// background threads and drain entries.
-pub struct Cache<K, V, P = NoEvict>
+/// Configure [`CacheBuilder::on_evict`] to handle evicted entries (or run keyed
+/// delayed tasks with `Cache<K, ()>` or `Cache<K, Payload>`). Dropping `Cache`
+/// automatically calls [`close`](Self::close) to stop background threads and
+/// drain entries.
+pub struct Cache<K, V>
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
-    pub(crate) inner: Arc<CacheInner<K, V, P>>,
+    pub(crate) inner: Arc<CacheInner<K, V>>,
     close_once: Once,
     ticker_handle: Mutex<Option<JoinHandle<()>>>,
     worker_handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
-impl<K, V, P> Default for Cache<K, V, P>
+impl<K, V> Default for Cache<K, V>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
     V: Send + Sync + 'static,
-    P: EvictPolicy<V>,
 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K, V, P> Cache<K, V, P>
+impl<K, V> Cache<K, V>
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
     /// Creates a new [`CacheBuilder`] to configure the cache.
-    pub fn builder() -> CacheBuilder<K, V, P> {
+    pub fn builder() -> CacheBuilder<K, V> {
         CacheBuilder::new()
     }
 
@@ -261,7 +263,12 @@ where
         CacheBuilder::new().build()
     }
 
-    fn from_parts(cfg: Config, policy: P, clock: Clock, spawn_ticker: bool) -> Self
+    fn from_parts(
+        cfg: Config,
+        on_evict: Option<OnEvictFn<K, V>>,
+        clock: Clock,
+        spawn_ticker: bool,
+    ) -> Self
     where
         K: Send + Sync + 'static,
         V: Send + Sync + 'static,
@@ -279,23 +286,25 @@ where
                 clock.clone(),
                 &cfg,
                 max_per_shard,
-                policy.clone(),
+                on_evict.clone(),
             ));
         }
 
         let mut worker_handles = Vec::new();
-        let evict_pool = if P::ENABLED && cfg.evict_workers > 0 {
+        let evict_pool = if let Some(cb) = &on_evict
+            && cfg.evict_workers > 0
+        {
             let cap = (cfg.evict_workers * 4).max(64);
             let pool = Arc::new(EvictPool::new(cap));
             for i in 0..cfg.evict_workers {
                 let worker_pool = Arc::clone(&pool);
-                let worker_policy = policy.clone();
+                let worker_cb = Arc::clone(cb);
                 let h = thread::Builder::new()
                     .name(format!("cachex-evict-{i}"))
                     .spawn(move || {
                         while let Some(batch) = worker_pool.recv() {
                             for item in batch {
-                                worker_policy.on_evict(item.value, item.reason);
+                                worker_cb(item.key, item.value, item.reason);
                             }
                         }
                     })
@@ -313,7 +322,7 @@ where
             mask: (cfg.shards - 1) as u64,
             clock,
             default_ttl: cfg.default_ttl,
-            policy,
+            on_evict,
             next_wakeup_ms: AtomicU64::new(0),
             evict_pool,
             closed: AtomicBool::new(false),
@@ -344,7 +353,7 @@ where
     }
 
     #[inline]
-    fn shard_for<Q>(&self, key: &Q) -> &Shard<K, V, P>
+    fn shard_for<Q>(&self, key: &Q) -> &Shard<K, V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -519,10 +528,11 @@ where
     }
 
     /// Atomically removes and returns the live value for `key` without invoking
-    /// eviction callbacks, transferring ownership back to the caller.
+    /// `on_evict`, transferring ownership back to the caller.
     ///
     /// If `key` is absent or already expired, returns `None` (and notifies
-    /// `EvictReason::Expired` on [`EvictCache`] if a lazily expired entry was removed).
+    /// `EvictReason::Expired` if `on_evict` is configured and a lazily expired
+    /// entry was removed).
     pub fn take<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -575,7 +585,7 @@ where
     ///
     /// Each shard is snapshotted lazily under a read lock so user iteration
     /// never holds shard locks.
-    pub fn iter(&self) -> CacheIter<'_, K, V, P>
+    pub fn iter(&self) -> CacheIter<'_, K, V>
     where
         V: Clone,
     {
@@ -589,9 +599,9 @@ where
     /// Stops the background expiration thread, waits for any in-flight eviction
     /// workers to complete, and clears all shards.
     ///
-    /// On [`EvictCache`], remaining entries are drained and notified with
-    /// [`EvictReason::Closed`] (or [`EvictReason::Expired`] if already past their TTL).
-    /// Calling `close` more than once is safe and idempotent.
+    /// If `on_evict` is configured, remaining entries are drained and notified
+    /// with [`EvictReason::Closed`] (or [`EvictReason::Expired`] if already past
+    /// their TTL). Calling `close` more than once is safe and idempotent.
     pub fn close(&self) {
         self.close_once.call_once(|| {
             self.inner.closed.store(true, Ordering::Release);
@@ -631,10 +641,9 @@ where
     }
 }
 
-impl<K, V, P> Drop for Cache<K, V, P>
+impl<K, V> Drop for Cache<K, V>
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
     fn drop(&mut self) {
         self.close();
@@ -642,21 +651,19 @@ where
 }
 
 /// Iterator over live key-value pairs returned by [`Cache::iter`].
-pub struct CacheIter<'a, K, V, P = NoEvict>
+pub struct CacheIter<'a, K, V>
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
-    cache: &'a Cache<K, V, P>,
+    cache: &'a Cache<K, V>,
     shard_idx: usize,
     current: std::vec::IntoIter<(K, V)>,
 }
 
-impl<'a, K, V, P> Iterator for CacheIter<'a, K, V, P>
+impl<'a, K, V> Iterator for CacheIter<'a, K, V>
 where
     K: Eq + Hash + Clone,
     V: Clone,
-    P: EvictPolicy<V>,
 {
     type Item = (K, V);
 
@@ -678,11 +685,12 @@ where
     }
 }
 
-fn dispatch_evicted<K, V, P>(inner: &CacheInner<K, V, P>, buf: &mut Vec<EvictedEntry<V>>)
-where
-    P: EvictPolicy<V>,
-{
-    if !P::ENABLED || buf.is_empty() {
+fn dispatch_evicted<K, V>(inner: &CacheInner<K, V>, buf: &mut Vec<EvictedEntry<K, V>>) {
+    let Some(cb) = &inner.on_evict else {
+        buf.clear();
+        return;
+    };
+    if buf.is_empty() {
         return;
     }
     if let Some(pool) = &inner.evict_pool {
@@ -691,13 +699,13 @@ where
         } else {
             while !buf.is_empty() {
                 let chunk_len = buf.len().min(EVICT_WORKER_CHUNK_SIZE);
-                let chunk: Vec<EvictedEntry<V>> = buf.drain(..chunk_len).collect();
+                let chunk: Vec<EvictedEntry<K, V>> = buf.drain(..chunk_len).collect();
                 pool.send(chunk);
             }
         }
     } else {
         for item in buf.drain(..) {
-            inner.policy.on_evict(item.value, item.reason);
+            cb(item.key, item.value, item.reason);
         }
     }
     if buf.capacity() > SLOT_SHRINK_CAP_THRESHOLD {
@@ -720,15 +728,14 @@ impl AdaptiveScheduler {
 
     /// Runs one adaptive tick at `now` and returns the next target wakeup timestamp (ms).
     /// Returns `None` if the cache was closed.
-    pub(crate) fn step<K, V, P>(
+    pub(crate) fn step<K, V>(
         &mut self,
-        inner: &CacheInner<K, V, P>,
+        inner: &CacheInner<K, V>,
         now: NonZeroU64,
-        evict_buf: &mut Vec<EvictedEntry<V>>,
+        evict_buf: &mut Vec<EvictedEntry<K, V>>,
     ) -> Option<u64>
     where
         K: Eq + Hash + Clone,
-        P: EvictPolicy<V>,
     {
         let now_ms = now.get();
         let wheel_due = now_ms >= self.next_wheel_ms;
@@ -739,7 +746,7 @@ impl AdaptiveScheduler {
                 .saturating_add(steps.saturating_mul(FIXED_TICK_MS));
         }
 
-        let mut dispatch = |buf: &mut Vec<EvictedEntry<V>>| dispatch_evicted(inner, buf);
+        let mut dispatch = |buf: &mut Vec<EvictedEntry<K, V>>| dispatch_evicted(inner, buf);
 
         let mut earliest = self.next_wheel_ms;
         for shard in inner.shards.iter() {
@@ -786,13 +793,12 @@ impl AdaptiveScheduler {
     }
 }
 
-fn tick_loop<K, V, P>(inner: Arc<CacheInner<K, V, P>>)
+fn tick_loop<K, V>(inner: Arc<CacheInner<K, V>>)
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
     let mut scheduler = AdaptiveScheduler::new(inner.clock.now_ms());
-    let mut evict_buf: Vec<EvictedEntry<V>> = Vec::new();
+    let mut evict_buf: Vec<EvictedEntry<K, V>> = Vec::new();
 
     loop {
         let now = inner.clock.now_ms();

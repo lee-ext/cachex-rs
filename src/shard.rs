@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 use crate::config::{Config, Expiry, FIXED_TICK_MS};
-use crate::evict::{EvictPolicy, EvictReason, EvictedEntry, NoEvict};
+use crate::evict::{EvictReason, EvictedEntry, OnEvictFn};
 use crate::wheel::{
     SLICE_COMPACT_MIN_LEN, ScheduleTier, SlotOutcome, TimeWheel, sort_expire_items_desc,
 };
@@ -92,22 +92,26 @@ pub(crate) struct ShardState<K, V> {
 /// A single cache shard, aligned to 128 bytes to prevent false sharing across
 /// both 64-byte (x86-64) and 128-byte (Apple Silicon) cache lines.
 #[repr(align(128))]
-pub(crate) struct Shard<K, V, P = NoEvict> {
+pub(crate) struct Shard<K, V> {
     pub(crate) state: RwLock<ShardState<K, V>>,
     /// Earliest scheduled 5ms sub-slot fire timestamp (`0` if none).
     /// Updated under shard write lock and read lock-free by the adaptive ticker.
     pub(crate) next_early_ms: AtomicU64,
     clock: Clock,
     max_entries: usize,
-    policy: P,
+    on_evict: Option<OnEvictFn<K, V>>,
 }
 
-impl<K, V, P> Shard<K, V, P>
+impl<K, V> Shard<K, V>
 where
     K: Eq + Hash + Clone,
-    P: EvictPolicy<V>,
 {
-    pub(crate) fn new(clock: Clock, cfg: &Config, max_entries: usize, policy: P) -> Self {
+    pub(crate) fn new(
+        clock: Clock,
+        cfg: &Config,
+        max_entries: usize,
+        on_evict: Option<OnEvictFn<K, V>>,
+    ) -> Self {
         let now = clock.now_ms();
         Self {
             state: RwLock::new(ShardState {
@@ -119,7 +123,7 @@ where
             next_early_ms: AtomicU64::new(0),
             clock,
             max_entries,
-            policy,
+            on_evict,
         }
     }
 
@@ -139,71 +143,67 @@ where
 
     /// Stores `(key, value, ttl)` and returns `Some(fire_ms)` if the entry
     /// was placed in the 5ms sub-wheel and may require an early wakeup.
+    #[inline]
     pub(crate) fn set(&self, key: K, value: V, ttl: Expiry) -> Option<NonZeroU64> {
         if ttl.is_immediate_expire() {
             self.delete(&key);
             return None;
         }
-        let now = self.clock.now_ms();
-        let evicted: Option<(V, EvictReason)>;
-        let early: Option<NonZeroU64>;
-
-        {
-            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-            if state.closed {
-                return None;
-            }
-            let at_capacity = self.max_entries > 0 && state.items.len() >= self.max_entries;
-            let ShardState {
-                items,
-                wheel,
-                version,
-                ..
-            } = &mut *state;
-
-            let need_compact;
-            (evicted, early, need_compact) = match items.entry(key) {
-                hash_map::Entry::Occupied(mut occ) => {
-                    let (old_val, reason, early_ms, added_overflow) =
-                        replace_occupied(wheel, version, &mut occ, value, ttl, now);
-                    (Some((old_val, reason)), early_ms, added_overflow)
-                }
-                hash_map::Entry::Vacant(vac) => {
-                    if at_capacity {
-                        let key = vac.into_key();
-                        let victim = evict_one_locked(items, now);
-                        let (entry, early_ms, added_overflow) =
-                            schedule_new(wheel, version, &key, value, ttl, now);
-                        items.insert(key, entry);
-                        (Some(victim), early_ms, added_overflow)
-                    } else {
-                        let (entry, early_ms, added_overflow) =
-                            schedule_new(wheel, version, vac.key(), value, ttl, now);
-                        vac.insert(entry);
-                        (None, early_ms, added_overflow)
-                    }
-                }
-            };
-            self.record_early_locked(early);
-            if need_compact {
-                maybe_compact_overflow_locked(&mut state);
-            }
-        }
-
-        if P::ENABLED
-            && let Some((v, reason)) = evicted
-        {
-            self.policy.on_evict(v, reason);
-        }
-        early
+        self.set_inner(key, value, ttl, false).1
     }
 
+    #[inline]
     pub(crate) fn set_nx(&self, key: K, value: V, ttl: Expiry) -> (bool, Option<NonZeroU64>) {
         if ttl.is_immediate_expire() {
             return (false, None);
         }
+        self.set_inner(key, value, ttl, true)
+    }
+
+    fn set_inner(
+        &self,
+        key: K,
+        value: V,
+        ttl: Expiry,
+        only_if_absent: bool,
+    ) -> (bool, Option<NonZeroU64>) {
+        let has_evict = self.on_evict.is_some();
+
+        // Fast path for unbounded plain-cache `NO_TTL` writes: skip `Instant::now()`.
+        if !only_if_absent && ttl == Expiry::Never && !has_evict && self.max_entries == 0 {
+            let _dropped_outside_lock: Option<V>;
+            {
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    return (false, None);
+                }
+                state.version = state.version.wrapping_add(1);
+                let new_ver = state.version & !VERSION_FLAGS_MASK;
+                _dropped_outside_lock = match state.items.entry(key) {
+                    hash_map::Entry::Occupied(mut occ) => {
+                        let e = occ.get_mut();
+                        e.expire_at = None;
+                        e.version = new_ver;
+                        Some(std::mem::replace(&mut e.value, value))
+                    }
+                    hash_map::Entry::Vacant(vac) => {
+                        vac.insert(Entry {
+                            value,
+                            expire_at: None,
+                            version: new_ver,
+                        });
+                        None
+                    }
+                };
+            }
+            return (true, None);
+        }
+
         let now = self.clock.now_ms();
-        let evicted: Option<(V, EvictReason)>;
+        // Declared outside the lock guard so heavy `V` destructors always run
+        // outside the shard write lock even when `on_evict` is not configured.
+        let evicted: Option<EvictedEntry<K, V>>;
+        let _dropped_val: Option<V>;
         let early: Option<NonZeroU64>;
 
         {
@@ -220,14 +220,32 @@ where
             } = &mut *state;
 
             let need_compact;
-            (evicted, early, need_compact) = match items.entry(key) {
+            (evicted, _dropped_val, early, need_compact) = match items.entry(key) {
                 hash_map::Entry::Occupied(mut occ) => {
-                    if occ.get().expire_at.is_none_or(|exp| now < exp) {
+                    if only_if_absent && occ.get().expire_at.is_none_or(|exp| now < exp) {
                         return (false, None);
                     }
+                    let old_key = if has_evict {
+                        Some(occ.key().clone())
+                    } else {
+                        None
+                    };
                     let (old_val, reason, early_ms, added_overflow) =
                         replace_occupied(wheel, version, &mut occ, value, ttl, now);
-                    (Some((old_val, reason)), early_ms, added_overflow)
+                    if let Some(k) = old_key {
+                        (
+                            Some(EvictedEntry {
+                                key: k,
+                                value: old_val,
+                                reason,
+                            }),
+                            None,
+                            early_ms,
+                            added_overflow,
+                        )
+                    } else {
+                        (None, Some(old_val), early_ms, added_overflow)
+                    }
                 }
                 hash_map::Entry::Vacant(vac) => {
                     if at_capacity {
@@ -236,12 +254,16 @@ where
                         let (entry, early_ms, added_overflow) =
                             schedule_new(wheel, version, &key, value, ttl, now);
                         items.insert(key, entry);
-                        (Some(victim), early_ms, added_overflow)
+                        if has_evict {
+                            (Some(victim), None, early_ms, added_overflow)
+                        } else {
+                            (None, Some(victim.value), early_ms, added_overflow)
+                        }
                     } else {
                         let (entry, early_ms, added_overflow) =
                             schedule_new(wheel, version, vac.key(), value, ttl, now);
                         vac.insert(entry);
-                        (None, early_ms, added_overflow)
+                        (None, None, early_ms, added_overflow)
                     }
                 }
             };
@@ -251,10 +273,8 @@ where
             }
         }
 
-        if P::ENABLED
-            && let Some((v, reason)) = evicted
-        {
-            self.policy.on_evict(v, reason);
+        if let (Some(cb), Some(ev)) = (&self.on_evict, evicted) {
+            cb(ev.key, ev.value, ev.reason);
         }
         (true, early)
     }
@@ -265,7 +285,9 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let now = self.clock.now_ms();
-        let mut evicted: Option<(V, EvictReason)> = None;
+        let has_evict = self.on_evict.is_some();
+        let mut evicted: Option<EvictedEntry<K, V>> = None;
+        let mut _dropped_val: Option<V> = None;
         let mut early: Option<NonZeroU64> = None;
         let existed_live;
 
@@ -286,12 +308,28 @@ where
             };
 
             if existing.expire_at.is_some_and(|exp| now >= exp) {
-                let removed = items.remove(key).expect("key verified present");
-                evicted = Some((removed.value, EvictReason::Expired));
+                let (k, removed) = items.remove_entry(key).expect("key verified present");
+                if has_evict {
+                    evicted = Some(EvictedEntry {
+                        key: k,
+                        value: removed.value,
+                        reason: EvictReason::Expired,
+                    });
+                } else {
+                    _dropped_val = Some(removed.value);
+                }
                 existed_live = false;
             } else if ttl.is_immediate_expire() {
-                let removed = items.remove(key).expect("key verified present");
-                evicted = Some((removed.value, EvictReason::Deleted));
+                let (k, removed) = items.remove_entry(key).expect("key verified present");
+                if has_evict {
+                    evicted = Some(EvictedEntry {
+                        key: k,
+                        value: removed.value,
+                        reason: EvictReason::Deleted,
+                    });
+                } else {
+                    _dropped_val = Some(removed.value);
+                }
                 maybe_compact_overflow_locked(&mut state);
                 existed_live = true;
             } else {
@@ -340,10 +378,8 @@ where
             }
         }
 
-        if P::ENABLED
-            && let Some((v, reason)) = evicted
-        {
-            self.policy.on_evict(v, reason);
+        if let (Some(cb), Some(ev)) = (&self.on_evict, evicted) {
+            cb(ev.key, ev.value, ev.reason);
         }
         (existed_live, early)
     }
@@ -385,19 +421,19 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let existing = {
+        let (owned_key, existing) = {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if state.closed {
                 return None;
             }
-            let removed = state.items.remove(key)?;
+            let removed = state.items.remove_entry(key)?;
             maybe_compact_overflow_locked(&mut state);
             removed
         };
 
         if existing.expire_at.is_some_and(|exp| self.clock.now_ms() >= exp) {
-            if P::ENABLED {
-                self.policy.on_evict(existing.value, EvictReason::Expired);
+            if let Some(cb) = &self.on_evict {
+                cb(owned_key, existing.value, EvictReason::Expired);
             }
             return None;
         }
@@ -414,22 +450,20 @@ where
             if state.closed {
                 return;
             }
-            let removed = state.items.remove(key);
+            let removed = state.items.remove_entry(key);
             if removed.is_some() {
                 maybe_compact_overflow_locked(&mut state);
             }
             removed
         };
 
-        if P::ENABLED
-            && let Some(existing) = removed
-        {
+        if let (Some(cb), Some((owned_key, existing))) = (&self.on_evict, removed) {
             let reason = if existing.expire_at.is_some_and(|exp| self.clock.now_ms() >= exp) {
                 EvictReason::Expired
             } else {
                 EvictReason::Deleted
             };
-            self.policy.on_evict(existing.value, reason);
+            cb(owned_key, existing.value, reason);
         }
     }
 
@@ -443,7 +477,9 @@ where
 
     fn clear_and_close(&self, reason: EvictReason, mark_closed: bool) {
         let now = self.clock.now_ms();
-        let drained: Vec<EvictedEntry<V>>;
+        let has_evict = self.on_evict.is_some();
+        let drained: Vec<EvictedEntry<K, V>>;
+        let _dropped_items: HashMap<K, Entry<V>>;
 
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -453,33 +489,36 @@ where
             if mark_closed {
                 state.closed = true;
             }
-            if P::ENABLED && !state.items.is_empty() {
+            if has_evict && !state.items.is_empty() {
                 drained = state
                     .items
                     .drain()
-                    .map(|(_, e)| {
+                    .map(|(k, e)| {
                         let r = if e.expire_at.is_some_and(|exp| now >= exp) {
                             EvictReason::Expired
                         } else {
                             reason
                         };
                         EvictedEntry {
+                            key: k,
                             value: e.value,
                             reason: r,
                         }
                     })
                     .collect();
+                _dropped_items = HashMap::new();
             } else {
-                state.items.clear();
+                // Move items out so `Drop` runs outside the shard write lock.
+                _dropped_items = std::mem::take(&mut state.items);
                 drained = Vec::new();
             }
             state.wheel.reset(now.get());
             self.next_early_ms.store(0, Ordering::SeqCst);
         }
 
-        if P::ENABLED {
+        if let Some(cb) = &self.on_evict {
             for item in drained {
-                self.policy.on_evict(item.value, item.reason);
+                cb(item.key, item.value, item.reason);
             }
         }
     }
@@ -511,11 +550,12 @@ where
     pub(crate) fn on_wheel_tick<D>(
         &self,
         now: NonZeroU64,
-        buf: &mut Vec<EvictedEntry<V>>,
+        buf: &mut Vec<EvictedEntry<K, V>>,
         dispatch: &mut D,
     ) where
-        D: FnMut(&mut Vec<EvictedEntry<V>>),
+        D: FnMut(&mut Vec<EvictedEntry<K, V>>),
     {
+        let has_evict = self.on_evict.is_some();
         let mut sort_job = None;
 
         {
@@ -536,9 +576,10 @@ where
                     return SlotOutcome::Stale;
                 };
                 if now >= exp {
-                    let removed = items.remove(key).expect("key verified present");
-                    if P::ENABLED {
+                    let (k, removed) = items.remove_entry(key).expect("key verified present");
+                    if has_evict {
                         buf.push(EvictedEntry {
+                            key: k,
                             value: removed.value,
                             reason: EvictReason::Expired,
                         });
@@ -556,7 +597,7 @@ where
                 .store(wheel.next_sub_expire_ms(), Ordering::SeqCst);
         }
 
-        if P::ENABLED && !buf.is_empty() {
+        if has_evict && !buf.is_empty() {
             dispatch(buf);
         }
 
@@ -570,15 +611,18 @@ where
         }
     }
 
-    /// Drains due 5ms sub-slots and refreshes `next_early_ms`.
+    /// Drains due 5ms sub-slots (single `HashMap::entry` lookup per item) and
+    /// refreshes `next_early_ms`.
     pub(crate) fn on_early_tick<D>(
         &self,
         now: NonZeroU64,
-        buf: &mut Vec<EvictedEntry<V>>,
+        buf: &mut Vec<EvictedEntry<K, V>>,
         dispatch: &mut D,
     ) where
-        D: FnMut(&mut Vec<EvictedEntry<V>>),
+        D: FnMut(&mut Vec<EvictedEntry<K, V>>),
     {
+        let has_evict = self.on_evict.is_some();
+
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if state.closed {
@@ -587,31 +631,28 @@ where
             let ShardState { items, wheel, .. } = &mut *state;
 
             wheel.expire_sub(now.get(), |key, version| {
-                let Some(cur) = items.get(key) else {
-                    return SlotOutcome::Stale;
-                };
-                if cur.version != version {
-                    return SlotOutcome::Stale;
-                }
-                if cur.expire_at.is_some_and(|exp| now >= exp) {
-                    let removed = items.remove(key).expect("key verified present");
-                    if P::ENABLED {
-                        buf.push(EvictedEntry {
-                            value: removed.value,
-                            reason: EvictReason::Expired,
-                        });
+                if let hash_map::Entry::Occupied(occ) = items.entry(key) {
+                    let cur = occ.get();
+                    if cur.version == version && cur.expire_at.is_some_and(|exp| now >= exp) {
+                        let (k, removed) = occ.remove_entry();
+                        if has_evict {
+                            buf.push(EvictedEntry {
+                                key: k,
+                                value: removed.value,
+                                reason: EvictReason::Expired,
+                            });
+                        }
+                        return true;
                     }
-                    SlotOutcome::Expired
-                } else {
-                    SlotOutcome::Stale
                 }
+                false
             });
 
             self.next_early_ms
                 .store(wheel.next_sub_expire_ms(), Ordering::SeqCst);
         }
 
-        if P::ENABLED && !buf.is_empty() {
+        if has_evict && !buf.is_empty() {
             dispatch(buf);
         }
     }
@@ -755,8 +796,12 @@ where
 }
 
 /// Evicts one entry from a non-empty shard map using 5-key sampling
-/// (expired first, then earliest-expiring, then oldest).
-fn evict_one_locked<K, V>(items: &mut HashMap<K, Entry<V>>, now: NonZeroU64) -> (V, EvictReason)
+/// (expired first, then earliest-expiring, then oldest), transferring ownership
+/// of both `K` and `V`.
+fn evict_one_locked<K, V>(
+    items: &mut HashMap<K, Entry<V>>,
+    now: NonZeroU64,
+) -> EvictedEntry<K, V>
 where
     K: Eq + Hash + Clone,
 {
@@ -769,7 +814,11 @@ where
             let removed = items
                 .remove(&expired_key)
                 .expect("sampled expired key present");
-            return (removed.value, EvictReason::Expired);
+            return EvictedEntry {
+                key: expired_key,
+                value: removed.value,
+                reason: EvictReason::Expired,
+            };
         }
         let better = match &victim {
             None => true,
@@ -787,7 +836,11 @@ where
 
     let (victim_key, _, _) = victim.expect("evict_one_locked called on non-empty map");
     let removed = items.remove(&victim_key).expect("sampled victim present");
-    (removed.value, EvictReason::Capacity)
+    EvictedEntry {
+        key: victim_key,
+        value: removed.value,
+        reason: EvictReason::Capacity,
+    }
 }
 
 #[inline]
