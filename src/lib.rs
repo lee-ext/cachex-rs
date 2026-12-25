@@ -21,7 +21,7 @@ mod evict;
 mod shard;
 mod wheel;
 
-pub use cache::{Cache, CacheBuilder, CacheIter};
+pub use cache::{Cache, CacheBuilder, CacheIter, TtlScope};
 pub use config::{Expiry, NO_TTL};
 pub use evict::EvictReason;
 

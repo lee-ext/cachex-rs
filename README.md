@@ -6,7 +6,7 @@
 
 `cachex` intentionally uses **zero dependencies** (`std` only) and does **not** depend on `tokio`:
 
-1. **Pure in-memory critical sections**: Shard operations (`get`, `set`, `set_nx`, `touch`, `take`, `delete`) take tens of nanoseconds and never cross `.await` points. Tokio's own documentation explicitly recommends synchronous `std::sync::RwLock` over `tokio::sync::RwLock` for short in-memory locks.
+1. **Pure in-memory critical sections**: Shard operations (`get`, `get_with`, `get_mut_with`, `set`, `set_if`, `touch`, `touch_if`, `take`, `delete`) take tens of nanoseconds and never cross `.await` points. Tokio's own documentation explicitly recommends synchronous `std::sync::RwLock` over `tokio::sync::RwLock` for short in-memory locks.
 2. **Runtime-agnostic**: `Cache<K, V>` is `Send + Sync` and works identically in synchronous Rust, `tokio`, `axum`, `tonic`, `actix-web`, `smol`, and CLI tools—just wrap in `Arc` and call directly without `.await` overhead.
 3. **Single adaptive background OS thread**: One sleeping `std::thread` with `Condvar::wait_timeout` drives every shard on a fixed 1-second wheel tick and wakes early on the exact occupied 5ms sub-wheel slot (`u64::trailing_zeros` in O(1)), avoiding per-shard threads and avoiding `Drop` panics outside an async runtime.
 4. **Non-blocking async worker pools**: Eviction callbacks run on the dedicated background thread (or an optional bounded batch worker pool via `.evict_workers(n)`) rather than Tokio's worker pool; to trigger async work from `on_evict`, capture a `tokio::sync::mpsc::UnboundedSender` or `tokio::runtime::Handle` once in the closure passed to `.on_evict(...)`.
@@ -38,11 +38,13 @@ fn main() {
         .max_entries(100_000)
         .build();
 
-    cache.set("user:42".into(), "alice".into());                           // default TTL (5m)
-    cache.set_with_ttl("user:43".into(), "bob".into(), Duration::from_secs(30));
-    cache.set_with_ttl("config:v1".into(), "prod".into(), NO_TTL);         // never expires
-    cache.set_nx("msg:1001".into(), "dedup".into());                       // set if absent/expired
-    cache.touch("user:42");                                                // renew with default TTL
+    cache.set("user:42".into(), "alice".into());                               // default TTL (5m)
+    cache.with_ttl(Duration::from_secs(30)).set("user:43".into(), "bob".into());
+    cache.with_ttl(NO_TTL).set("config:v1".into(), "prod".into());             // never expires
+    cache.set_if("msg:1001".into(), "dedup".into(), |cur| cur.is_none());      // atomic insert-if-absent
+    cache.touch("user:42");                                                    // renew with default TTL
+    cache.touch_if("user:42", |v| v == "alice");                               // atomic conditional renew
+    cache.get_mut_with("user:42", |v| v.push_str("!"));                        // zero-copy in-place mutate
 
     if let Some(name) = cache.get("user:42") {
         println!("hit: {name}");
@@ -74,11 +76,12 @@ let tasks = Cache::<String, ()>::builder()
     })
     .build();
 
-// Schedule a delayed task (e.g., message ACK timeout).
-tasks.set_with_ttl("ack:msg-1001".into(), (), Duration::from_secs(5));
+// Schedule delayed tasks via a reusable zero-allocation TTL scope.
+let ack = tasks.with_ttl(Duration::from_secs(5));
+ack.set("ack:msg-1001".into(), ());
 
 // Reschedule / debounce without allocating a new timer.
-tasks.touch_with_ttl("ack:msg-1001", Duration::from_secs(10));
+tasks.with_ttl(Duration::from_secs(10)).touch("ack:msg-1001");
 
 // ACK arrived: cancel silently without invoking on_evict.
 tasks.take("ack:msg-1001");

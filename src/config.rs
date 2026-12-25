@@ -2,9 +2,10 @@ use std::time::Duration;
 
 /// Sentinel value indicating that a cache entry never expires (alias for [`Expiry::Never`]).
 ///
-/// Passing `Duration::ZERO` (i.e. `Expiry::After(Duration::ZERO)`) to `*_with_ttl`
-/// methods treats the entry as immediately expired (not stored / deletes any
-/// existing entry).
+/// Passing `Duration::ZERO` (i.e. `Expiry::After(Duration::ZERO)`) via
+/// [`Cache::with_ttl`](crate::Cache::with_ttl) treats the entry as immediately
+/// expired (`set` / `touch` / `touch_if` delete any matching existing entry;
+/// `set_if` returns `false` without storing or deleting).
 pub const NO_TTL: Expiry = Expiry::Never;
 
 pub(crate) const DEFAULT_SHARDS: usize = 32;

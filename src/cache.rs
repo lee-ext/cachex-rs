@@ -67,8 +67,9 @@ impl<K, V> CacheBuilder<K, V> {
         self
     }
 
-    /// Sets the default TTL used by [`Cache::set`], [`Cache::set_nx`], and
-    /// [`Cache::touch`] when no explicit TTL is provided.
+    /// Sets the default TTL used by [`Cache::set`], [`Cache::set_if`],
+    /// [`Cache::touch`], and [`Cache::touch_if`] when called directly on
+    /// [`Cache`] rather than through [`Cache::with_ttl`].
     ///
     /// Pass a positive [`Duration`] or [`Expiry::Never`] / [`NO_TTL`](crate::NO_TTL).
     /// Passing `Duration::ZERO` panics in [`build`](Self::build).
@@ -411,8 +412,22 @@ where
     #[inline]
     fn require_default_ttl(&self) -> Expiry {
         self.inner.default_ttl.expect(
-            "cachex: default TTL not configured; use CacheBuilder::default_ttl or *_with_ttl",
+            "cachex: default TTL not configured; use CacheBuilder::default_ttl or Cache::with_ttl",
         )
+    }
+
+    /// Returns a lightweight, zero-allocation [`TtlScope`] bound to an explicit
+    /// `ttl` for subsequent `set`, `set_if`, `touch`, and `touch_if` calls.
+    ///
+    /// Pass a positive [`Duration`], [`Expiry::Never`] / [`NO_TTL`](crate::NO_TTL),
+    /// or `Duration::ZERO` (immediate expiration). The returned scope is `Copy`
+    /// and can be reused across repeated calls sharing the same TTL.
+    #[inline]
+    pub fn with_ttl(&self, ttl: impl Into<Expiry>) -> TtlScope<'_, K, V> {
+        TtlScope {
+            cache: self,
+            ttl: ttl.into(),
+        }
     }
 
     /// Stores `key` with `value` using the cache's default TTL.
@@ -421,43 +436,24 @@ where
     /// Panics if [`CacheBuilder::default_ttl`] was not configured.
     pub fn set(&self, key: K, value: V) {
         let ttl = self.require_default_ttl();
-        self.set_with_ttl(key, value, ttl);
+        self.with_ttl(ttl).set(key, value);
     }
 
-    /// Stores `key` with `value` and an explicit `ttl`.
+    /// Atomically evaluates `pred(existing_live_value)` under the shard write
+    /// lock and stores `key` with `value` using the default TTL only if `pred`
+    /// returns `true`. Returns `true` if stored.
     ///
-    /// Pass [`Expiry::Never`] / [`NO_TTL`](crate::NO_TTL) for entries that never expire.
-    /// Passing `Duration::ZERO` treats the entry as immediately expired: it is
-    /// not stored and any existing entry for `key` is deleted.
-    pub fn set_with_ttl(&self, key: K, value: V, ttl: impl Into<Expiry>) {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-        let shard = self.shard_for(&key);
-        shard.set(key, value, ttl.into(), |early| self.notify_early(early));
-    }
-
-    /// Stores `key` with `value` using the default TTL only if `key` is not
-    /// currently present (or has already expired). Returns `true` if stored.
+    /// Absent or lazily expired entries are passed to `pred` as `None`.
+    /// For example, insert-if-absent (`set_nx`) is `cache.set_if(k, v, |cur| cur.is_none())`.
+    ///
+    /// Keep `pred` short and do **not** call any method on the same `Cache`
+    /// inside `pred` (to avoid write-lock deadlock).
     ///
     /// # Panics
     /// Panics if [`CacheBuilder::default_ttl`] was not configured.
-    pub fn set_nx(&self, key: K, value: V) -> bool {
+    pub fn set_if(&self, key: K, value: V, pred: impl FnOnce(Option<&V>) -> bool) -> bool {
         let ttl = self.require_default_ttl();
-        self.set_nx_with_ttl(key, value, ttl)
-    }
-
-    /// Stores `key` with `value` and an explicit `ttl` only if `key` is not
-    /// currently present (or has already expired). Returns `true` if stored.
-    ///
-    /// Passing `Duration::ZERO` treats the entry as immediately expired and
-    /// does not store it (returns `false`).
-    pub fn set_nx_with_ttl(&self, key: K, value: V, ttl: impl Into<Expiry>) -> bool {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let shard = self.shard_for(&key);
-        shard.set_nx(key, value, ttl.into(), |fire| self.notify_early(fire))
+        self.with_ttl(ttl).set_if(key, value, pred)
     }
 
     /// Renews the expiration of an existing live `key` using the default TTL
@@ -471,27 +467,26 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let ttl = self.require_default_ttl();
-        self.touch_with_ttl(key, ttl)
+        self.with_ttl(ttl).touch(key)
     }
 
-    /// Updates the TTL of an existing live `key` without replacing its value.
+    /// Atomically evaluates `pred(&value)` for an existing live `key` under the
+    /// shard write lock and renews its expiration using the default TTL only if
+    /// `pred` returns `true`. Returns `true` if the key was updated.
     ///
-    /// Pass [`NO_TTL`](crate::NO_TTL) to remove expiration. Passing
-    /// `Duration::ZERO` expires (deletes) the key immediately.
-    /// Returns `true` if the key existed.
-    pub fn touch_with_ttl<Q>(&self, key: &Q, ttl: impl Into<Expiry>) -> bool
+    /// Absent or lazily expired keys return `false` without calling `pred`.
+    /// Keep `pred` short and do **not** call any method on the same `Cache`
+    /// inside `pred` (to avoid write-lock deadlock).
+    ///
+    /// # Panics
+    /// Panics if [`CacheBuilder::default_ttl`] was not configured.
+    pub fn touch_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let (ok, early) = self.shard_for(key).touch(key, ttl.into());
-        if let Some(fire) = early {
-            self.notify_early(fire);
-        }
-        ok
+        let ttl = self.require_default_ttl();
+        self.with_ttl(ttl).touch_if(key, pred)
     }
 
     /// Retrieves a cloned value for `key`, or `None` if absent, expired, or closed.
@@ -534,6 +529,28 @@ where
             return None;
         }
         self.shard_for(key).get_with(key, f).map(|(r, _)| r)
+    }
+
+    /// Modifies the value for a live `key` in-place under an exclusive shard
+    /// write lock without cloning `V`, replacing ownership, changing TTL, or
+    /// triggering `EvictReason::Replaced`.
+    ///
+    /// Returns `None` without calling `f` if `key` is absent, lazily expired
+    /// (which removes the expired entry and fires `EvictReason::Expired` outside
+    /// the shard lock), or closed.
+    ///
+    /// # Warning
+    /// Keep `f` short and pure in-memory, and **never** call any method on the
+    /// same `Cache` inside `f` (to avoid write-lock deadlock).
+    pub fn get_mut_with<Q, R>(&self, key: &Q, f: impl FnOnce(&mut V) -> R) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.shard_for(key).get_mut_with(key, f)
     }
 
     /// Reports whether `key` is currently present and not expired.
@@ -669,6 +686,117 @@ where
 {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Lightweight, zero-allocation view of a [`Cache`] bound to an explicit
+/// [`Expiry`], created via [`Cache::with_ttl`].
+///
+/// Implements `Copy` regardless of `K`/`V` bounds so a single scope can be
+/// reused across repeated calls sharing the same TTL.
+pub struct TtlScope<'a, K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    cache: &'a Cache<K, V>,
+    ttl: Expiry,
+}
+
+impl<K, V> Clone for TtlScope<'_, K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V> Copy for TtlScope<'_, K, V> where K: Eq + Hash + Clone {}
+
+impl<K, V> TtlScope<'_, K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    /// Stores `key` with `value` using this scope's TTL.
+    ///
+    /// Passing `Duration::ZERO` treats the entry as immediately expired: it is
+    /// not stored and any existing entry for `key` is deleted.
+    #[inline]
+    pub fn set(&self, key: K, value: V) {
+        if self.cache.inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let shard = self.cache.shard_for(&key);
+        shard.set(key, value, self.ttl, |early| self.cache.notify_early(early));
+    }
+
+    /// Atomically evaluates `pred(existing_live_value)` under the shard write
+    /// lock and stores `key` with `value` using this scope's TTL only if `pred`
+    /// returns `true`. Returns `true` if stored.
+    ///
+    /// Absent or lazily expired entries are passed to `pred` as `None`.
+    /// Passing `Duration::ZERO` treats the entry as immediately expired and
+    /// does not store or delete anything (returns `false`).
+    ///
+    /// Keep `pred` short and do **not** call any method on the same `Cache`
+    /// inside `pred` (to avoid write-lock deadlock).
+    #[inline]
+    pub fn set_if(&self, key: K, value: V, pred: impl FnOnce(Option<&V>) -> bool) -> bool {
+        if self.cache.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let shard = self.cache.shard_for(&key);
+        shard.set_if(key, value, self.ttl, pred, |fire| {
+            self.cache.notify_early(fire)
+        })
+    }
+
+    /// Updates the TTL of an existing live `key` to this scope's TTL without
+    /// replacing its value. Returns `true` if the key existed.
+    ///
+    /// Pass [`NO_TTL`](crate::NO_TTL) to remove expiration, or `Duration::ZERO`
+    /// to expire (delete) the key immediately.
+    #[inline]
+    pub fn touch<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if self.cache.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (ok, early) = self.cache.shard_for(key).touch(key, self.ttl);
+        if let Some(fire) = early {
+            self.cache.notify_early(fire);
+        }
+        ok
+    }
+
+    /// Atomically evaluates `pred(&value)` for an existing live `key` under the
+    /// shard write lock and updates its TTL to this scope's TTL only if `pred`
+    /// returns `true`. Returns `true` if the key was updated.
+    ///
+    /// Passing `Duration::ZERO` atomically deletes `key` if it is live and
+    /// satisfies `pred`. Absent or lazily expired keys return `false` without
+    /// calling `pred`.
+    ///
+    /// Keep `pred` short and do **not** call any method on the same `Cache`
+    /// inside `pred` (to avoid write-lock deadlock).
+    #[inline]
+    pub fn touch_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if self.cache.inner.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (ok, early) = self.cache.shard_for(key).touch_if(key, self.ttl, pred);
+        if let Some(fire) = early {
+            self.cache.notify_early(fire);
+        }
+        ok
     }
 }
 

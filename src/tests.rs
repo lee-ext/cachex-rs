@@ -89,7 +89,7 @@ fn test_basic_set_get_delete_clear() {
     assert_eq!(c.get("missing"), None);
 
     c.set("a".into(), 1);
-    c.set_with_ttl("b".into(), 2, Duration::from_secs(60));
+    c.with_ttl(Duration::from_secs(60)).set("b".into(), 2);
 
     assert_eq!(c.get("a"), Some(1));
     assert_eq!(c.get("b"), Some(2));
@@ -119,8 +119,8 @@ fn test_default_ttl() {
         .build_with_mock_clock(clock);
 
     c.set("default".into(), "v1".into());
-    c.set_with_ttl("perm".into(), "v2".into(), NO_TTL);
-    assert!(c.set_nx("nx".into(), "v3".into()));
+    c.with_ttl(NO_TTL).set("perm".into(), "v2".into());
+    assert!(c.set_if("nx".into(), "v3".into(), |cur| cur.is_none()));
 
     // Touch renews "default" after 3s with another 5s default TTL.
     driver.sleep(&c, Duration::from_secs(3));
@@ -145,8 +145,9 @@ fn test_panic_without_default_ttl() {
     let c = Cache::<String, i32>::builder().shards(4).build();
 
     assert!(catch_unwind(AssertUnwindSafe(|| c.set("k".into(), 1))).is_err());
-    assert!(catch_unwind(AssertUnwindSafe(|| c.set_nx("k".into(), 1))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| c.set_if("k".into(), 1, |cur| cur.is_none()))).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| c.touch("k"))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| c.touch_if("k", |_| true))).is_err());
     assert!(
         catch_unwind(|| {
             Cache::<String, i32>::builder()
@@ -156,9 +157,10 @@ fn test_panic_without_default_ttl() {
         .is_err()
     );
 
-    // *_with_ttl methods must still work without default_ttl.
-    c.set_with_ttl("k".into(), 1, Duration::from_secs(60));
+    // with_ttl scope methods must still work without default_ttl.
+    c.with_ttl(Duration::from_secs(60)).set("k".into(), 1);
     assert_eq!(c.get("k"), Some(1));
+    assert!(c.with_ttl(Duration::from_secs(60)).touch_if("k", |&v| v == 1));
     c.close();
 }
 
@@ -239,7 +241,7 @@ fn test_sub_tick_precision_within_5ms() {
         .build_with_mock_clock(clock);
 
     for (i, &ttl) in ttls.iter().enumerate() {
-        c.set_with_ttl(format!("k-{i}"), i, ttl);
+        c.with_ttl(ttl).set(format!("k-{i}"), i);
     }
 
     driver.sleep(&c, Duration::from_secs(13));
@@ -278,7 +280,7 @@ fn test_burst_short_ttls_coalesced_within_5ms() {
         .build_with_mock_clock(clock);
 
     for i in 0..COUNT {
-        c.set_with_ttl(i, (), Duration::from_millis((i + 1) as u64));
+        c.with_ttl(Duration::from_millis((i + 1) as u64)).set(i, ());
     }
 
     driver.sleep(&c, Duration::from_millis(250));
@@ -305,9 +307,9 @@ fn test_idle_tick_pre_sorts_overflow() {
         .build_with_mock_clock(clock);
 
     // Add unsorted long-TTL entries (> 60s) into overflow.
-    c.set_with_ttl("long3".into(), "3".into(), Duration::from_secs(3 * 3600));
-    c.set_with_ttl("long1".into(), "1".into(), Duration::from_secs(3600));
-    c.set_with_ttl("long2".into(), "2".into(), Duration::from_secs(2 * 3600));
+    c.with_ttl(Duration::from_secs(3 * 3600)).set("long3".into(), "3".into());
+    c.with_ttl(Duration::from_secs(3600)).set("long1".into(), "1".into());
+    c.with_ttl(Duration::from_secs(2 * 3600)).set("long2".into(), "2".into());
 
     {
         let state = c.inner.shards[0].state.read().unwrap();
@@ -335,7 +337,7 @@ fn test_time_wheel_proactive_expiration() {
         .wheel_size(10)
         .build_with_mock_clock(clock);
 
-    c.set_with_ttl("short".into(), 100, Duration::from_secs(3));
+    c.with_ttl(Duration::from_secs(3)).set("short".into(), 100);
     assert_eq!(c.get("short"), Some(100));
 
     driver.sleep(&c, Duration::from_secs(4));
@@ -353,10 +355,10 @@ fn test_overflow_lazy_sort_and_promotion() {
         .build_with_mock_clock(clock);
 
     // Insert long-TTL keys in unsorted order so they land in overflow.
-    c.set_with_ttl("week".into(), "7d".into(), Duration::from_secs(7 * 24 * 3600));
-    c.set_with_ttl("two_hours".into(), "2h".into(), Duration::from_secs(2 * 3600));
-    c.set_with_ttl("ninety_sec".into(), "90s".into(), Duration::from_secs(90));
-    c.set_with_ttl("three_min".into(), "3m".into(), Duration::from_secs(180));
+    c.with_ttl(Duration::from_secs(7 * 24 * 3600)).set("week".into(), "7d".into());
+    c.with_ttl(Duration::from_secs(2 * 3600)).set("two_hours".into(), "2h".into());
+    c.with_ttl(Duration::from_secs(90)).set("ninety_sec".into(), "90s".into());
+    c.with_ttl(Duration::from_secs(180)).set("three_min".into(), "3m".into());
     assert_eq!(c.len(), 4);
 
     // Advance 95s: "ninety_sec" promoted at 60s and expired at 90s.
@@ -384,11 +386,11 @@ fn test_overwrite_zombie_does_not_delete_new_value() {
         .wheel_size(16)
         .build_with_mock_clock(clock);
 
-    c.set_with_ttl("k".into(), "v1".into(), Duration::from_secs(2));
+    c.with_ttl(Duration::from_secs(2)).set("k".into(), "v1".into());
     driver.sleep(&c, Duration::from_secs(1));
 
     // Overwrite with longer TTL before v1 expires.
-    c.set_with_ttl("k".into(), "v2".into(), Duration::from_secs(10));
+    c.with_ttl(Duration::from_secs(10)).set("k".into(), "v2".into());
 
     // Advance past v1's original expiration (2s).
     driver.sleep(&c, Duration::from_secs(3));
@@ -409,7 +411,7 @@ fn test_overflow_zombie_compaction() {
         .build_with_mock_clock(clock);
 
     for i in 0..200 {
-        c.set_with_ttl("hot".into(), i, Duration::from_secs(3600));
+        c.with_ttl(Duration::from_secs(3600)).set("hot".into(), i);
     }
     assert_eq!(c.get("hot"), Some(199));
     assert_eq!(c.len(), 1);
@@ -428,7 +430,7 @@ fn test_get_with_ttl() {
         .build_with_mock_clock(clock);
 
     c.set("perm".into(), "forever".into());
-    c.set_with_ttl("temp".into(), "ephemeral".into(), Duration::from_secs(10));
+    c.with_ttl(Duration::from_secs(10)).set("temp".into(), "ephemeral".into());
 
     assert_eq!(
         c.get_with_ttl("perm"),
@@ -577,7 +579,7 @@ fn test_same_tick_overwrite_reuses_wheel_slot() {
 }
 
 #[test]
-fn test_set_nx() {
+fn test_set_if_insert_if_absent() {
     let (clock, ms) = Clock::mock();
     let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
     let c = Cache::<String, String>::builder()
@@ -585,12 +587,21 @@ fn test_set_nx() {
         .wheel_size(16)
         .build_with_mock_clock(clock);
 
-    assert!(c.set_nx_with_ttl("msg:1".into(), "first".into(), Duration::from_secs(1)));
-    assert!(!c.set_nx_with_ttl("msg:1".into(), "second".into(), Duration::from_secs(1)));
+    assert!(
+        c.with_ttl(Duration::from_secs(1))
+            .set_if("msg:1".into(), "first".into(), |cur| cur.is_none())
+    );
+    assert!(
+        !c.with_ttl(Duration::from_secs(1))
+            .set_if("msg:1".into(), "second".into(), |cur| cur.is_none())
+    );
     assert_eq!(c.get("msg:1"), Some("first".into()));
 
     driver.sleep(&c, Duration::from_millis(1100));
-    assert!(c.set_nx_with_ttl("msg:1".into(), "second".into(), Duration::from_secs(5)));
+    assert!(
+        c.with_ttl(Duration::from_secs(5))
+            .set_if("msg:1".into(), "second".into(), |cur| cur.is_none())
+    );
     assert_eq!(c.get("msg:1"), Some("second".into()));
 }
 
@@ -603,18 +614,18 @@ fn test_touch() {
         .wheel_size(60)
         .build_with_mock_clock(clock);
 
-    assert!(!c.touch_with_ttl("missing", Duration::from_secs(60)));
+    assert!(!c.with_ttl(Duration::from_secs(60)).touch("missing"));
 
-    c.set_with_ttl("sess:1".into(), "online".into(), Duration::from_secs(3));
+    c.with_ttl(Duration::from_secs(3)).set("sess:1".into(), "online".into());
     driver.sleep(&c, Duration::from_secs(2));
 
     // Renew TTL to 10s before original 3s expiration.
-    assert!(c.touch_with_ttl("sess:1", Duration::from_secs(10)));
+    assert!(c.with_ttl(Duration::from_secs(10)).touch("sess:1"));
     driver.sleep(&c, Duration::from_secs(3));
     assert_eq!(c.get("sess:1"), Some("online".into()));
 
     // Touch with NO_TTL removes expiration.
-    assert!(c.touch_with_ttl("sess:1", NO_TTL));
+    assert!(c.with_ttl(NO_TTL).touch("sess:1"));
     driver.sleep(&c, Duration::from_secs(30));
     assert_eq!(
         c.get_with_ttl("sess:1"),
@@ -622,7 +633,7 @@ fn test_touch() {
     );
 
     // Touch with Duration::ZERO expires (deletes) the key immediately.
-    assert!(c.touch_with_ttl("sess:1", Duration::ZERO));
+    assert!(c.with_ttl(Duration::ZERO).touch("sess:1"));
     assert_eq!(c.get("sess:1"), None);
 }
 
@@ -630,18 +641,25 @@ fn test_touch() {
 fn test_zero_ttl_immediate_expire() {
     let c = Cache::<String, String>::builder().shards(4).build();
 
-    c.set_with_ttl("zero".into(), "v".into(), Duration::ZERO);
+    c.with_ttl(Duration::ZERO).set("zero".into(), "v".into());
     assert!(!c.has("zero"));
 
     // Overwriting an existing key with zero TTL deletes it immediately.
-    c.set_with_ttl("live".into(), "v1".into(), Duration::from_secs(60));
-    c.set_with_ttl("live".into(), "v2".into(), Duration::ZERO);
+    c.with_ttl(Duration::from_secs(60)).set("live".into(), "v1".into());
+    c.with_ttl(Duration::ZERO).set("live".into(), "v2".into());
     assert!(!c.has("live"));
 
-    // set_nx_with_ttl with zero TTL does not store and does not delete live key.
-    assert!(!c.set_nx_with_ttl("nx-zero".into(), "v".into(), Duration::ZERO));
-    c.set_with_ttl("nx-live".into(), "v1".into(), Duration::from_secs(60));
-    assert!(!c.set_nx_with_ttl("nx-live".into(), "v2".into(), Duration::ZERO));
+    // with_ttl(Duration::ZERO).set_if does not store and does not delete a live key.
+    assert!(
+        !c.with_ttl(Duration::ZERO)
+            .set_if("nx-zero".into(), "v".into(), |cur| cur.is_none())
+    );
+    c.with_ttl(Duration::from_secs(60))
+        .set("nx-live".into(), "v1".into());
+    assert!(
+        !c.with_ttl(Duration::ZERO)
+            .set_if("nx-live".into(), "v2".into(), |_| true)
+    );
     assert_eq!(c.get("nx-live"), Some("v1".into()));
 }
 
@@ -683,8 +701,8 @@ fn test_on_evict_reasons_and_owned_kv() {
         .build_with_mock_clock(clock);
 
     // 1. Replaced
-    c.set_with_ttl("k1".into(), "v-replaced".into(), Duration::from_secs(60));
-    c.set_with_ttl("k1".into(), "v-deleted".into(), Duration::from_secs(60));
+    c.with_ttl(Duration::from_secs(60)).set("k1".into(), "v-replaced".into());
+    c.with_ttl(Duration::from_secs(60)).set("k1".into(), "v-deleted".into());
     assert_eq!(
         events.lock().unwrap().pop(),
         Some(("k1".into(), "v-replaced".into(), EvictReason::Replaced))
@@ -698,7 +716,7 @@ fn test_on_evict_reasons_and_owned_kv() {
     );
 
     // 3. Expired (proactive wheel tick)
-    c.set_with_ttl("exp".into(), "v-expired".into(), Duration::from_secs(2));
+    c.with_ttl(Duration::from_secs(2)).set("exp".into(), "v-expired".into());
     driver.sleep(&c, Duration::from_millis(2010));
     assert_eq!(
         events.lock().unwrap().pop(),
@@ -707,11 +725,8 @@ fn test_on_evict_reasons_and_owned_kv() {
 
     // 4. Capacity (max_entries = 3)
     for idx in 0..4 {
-        c.set_with_ttl(
-            format!("c{idx}"),
-            format!("val-{idx}"),
-            Duration::from_secs(60),
-        );
+        c.with_ttl(Duration::from_secs(60))
+            .set(format!("c{idx}"), format!("val-{idx}"));
     }
     let cap_ev = events.lock().unwrap().pop().expect("expected 1 capacity eviction");
     assert_eq!(cap_ev.2, EvictReason::Capacity);
@@ -721,7 +736,7 @@ fn test_on_evict_reasons_and_owned_kv() {
     // 5. Closed (drains remaining live entries on close, idempotent)
     c.clear();
     events.lock().unwrap().clear();
-    c.set_with_ttl("stay".into(), "v-closed".into(), NO_TTL);
+    c.with_ttl(NO_TTL).set("stay".into(), "v-closed".into());
     c.close();
     assert_eq!(
         events.lock().unwrap().as_slice(),
@@ -754,14 +769,14 @@ fn test_on_evict_reentrant_no_deadlock() {
                     let cache = slot_cb.get().unwrap();
                     let _ = cache.len();
                     let _ = cache.has("other");
-                    cache.set_with_ttl("reborn".into(), 99, Duration::from_secs(60));
+                    cache.with_ttl(Duration::from_secs(60)).set("reborn".into(), 99);
                 }
             })
             .build_with_mock_clock(clock),
     );
     let _ = cache_slot.set(Arc::clone(&c));
 
-    c.set_with_ttl("k".into(), 42, Duration::from_millis(1500));
+    c.with_ttl(Duration::from_millis(1500)).set("k".into(), 42);
     driver.sleep(&c, Duration::from_millis(1510));
 
     assert_eq!(calls.load(Ordering::Acquire), 1);
@@ -782,7 +797,7 @@ fn test_take_transfers_ownership_without_on_evict() {
         })
         .build_with_mock_clock(clock.clone());
 
-    c.set_with_ttl("live".into(), "payload".into(), Duration::from_secs(60));
+    c.with_ttl(Duration::from_secs(60)).set("live".into(), "payload".into());
 
     assert_eq!(c.take("live"), Some("payload".into()));
     assert!(events.lock().unwrap().is_empty());
@@ -875,7 +890,7 @@ fn test_real_time_adaptive_early_wakeup_expiration() {
         .build();
 
     let start = Instant::now();
-    c.set_with_ttl("ack:1".into(), (), Duration::from_millis(50));
+    c.with_ttl(Duration::from_millis(50)).set("ack:1".into(), ());
 
     let (key, reason, fired) = rx
         .recv_timeout(Duration::from_secs(1))
@@ -900,7 +915,7 @@ fn test_sub_millisecond_ttl_rounds_up_to_1ms() {
         .build_with_mock_clock(clock);
 
     // Sub-millisecond positive TTL rounds up to 1ms rather than expiring immediately.
-    c.set_with_ttl("subms".into(), 7, Duration::from_micros(100));
+    c.with_ttl(Duration::from_micros(100)).set("subms".into(), 7);
     assert_eq!(
         c.get_with_ttl("subms"),
         Some((7, Expiry::After(Duration::from_millis(1))))
@@ -924,7 +939,7 @@ fn test_same_sub_slot_overwrite_reuses_version() {
         .build_with_mock_clock(clock);
 
     for i in 0..1000 {
-        c.set_with_ttl("fast".into(), i, Duration::from_millis(50));
+        c.with_ttl(Duration::from_millis(50)).set("fast".into(), i);
     }
 
     let total_sub_items: usize = {
@@ -1033,7 +1048,7 @@ fn test_evict_workers_burst_and_close() {
         for key in 0..total {
             c.set(key, ());
         }
-        c.set_with_ttl(total, (), Duration::from_millis(70));
+        c.with_ttl(Duration::from_millis(70)).set(total, ());
         driver.sleep(&c, Duration::from_millis(70));
 
         // Observe the later callback before close can drain expired entries itself.
@@ -1071,7 +1086,7 @@ fn test_sub_slots_lazily_allocated() {
     }
 
     // Adding a sub-second entry lazily allocates sub_slots.
-    c.set_with_ttl("sub".into(), 3, Duration::from_millis(50));
+    c.with_ttl(Duration::from_millis(50)).set("sub".into(), 3);
     {
         let state = c.inner.shards[0].state.read().unwrap();
         assert!(!state.wheel.sub_slots.is_empty());
@@ -1095,10 +1110,10 @@ fn test_plain_values_drop_outside_shard_lock() {
     let (tx, rx) = mpsc::channel();
     let c = Cache::builder().shards(1).build_with_mock_clock(clock);
     let value = || Probe(Arc::downgrade(&c.inner), tx.clone());
-    c.set_with_ttl(0, value(), NO_TTL);
-    c.set_with_ttl(0, value(), Duration::from_millis(50));
-    c.set_with_ttl(1, value(), Duration::from_secs(1));
-    c.set_with_ttl(2, value(), NO_TTL);
+    c.with_ttl(NO_TTL).set(0, value());
+    c.with_ttl(Duration::from_millis(50)).set(0, value());
+    c.with_ttl(Duration::from_secs(1)).set(1, value());
+    c.with_ttl(NO_TTL).set(2, value());
     c.delete(&2);
     driver.sleep(&c, Duration::from_secs(1));
 
@@ -1125,7 +1140,7 @@ fn test_lazy_wheel_slots_and_phase_lock() {
         .build_with_mock_clock(clock);
 
     // 1. Pure NO_TTL shard: wheel.slots stays unallocated and has_timed stays false.
-    c.set_with_ttl("forever".into(), 1, NO_TTL);
+    c.with_ttl(NO_TTL).set("forever".into(), 1);
     {
         let shard = &c.inner.shards[0];
         let state = shard.state.read().unwrap();
@@ -1144,7 +1159,7 @@ fn test_lazy_wheel_slots_and_phase_lock() {
     // expiration lands within <= 5ms of 3700ms (not delayed to 4000ms).
     driver.sleep(&c, Duration::from_millis(2500));
 
-    c.set_with_ttl("mid-second".into(), 2, Duration::from_millis(1200));
+    c.with_ttl(Duration::from_millis(1200)).set("mid-second".into(), 2);
     {
         let shard = &c.inner.shards[0];
         let state = shard.state.read().unwrap();
@@ -1174,18 +1189,18 @@ fn test_lazy_wheel_slots_and_phase_lock() {
             .is_empty()
     );
 
-    c.set_with_ttl("sub-only".into(), 3, Duration::from_millis(80));
+    c.with_ttl(Duration::from_millis(80)).set("sub-only".into(), 3);
     driver.sleep(&c, Duration::from_millis(85));
     assert!(!c.has("sub-only"));
 
-    // 3. Promoting a NO_TTL entry to timed via touch_with_ttl after clear()
+    // 3. Promoting a NO_TTL entry to timed via with_ttl(...).touch after clear()
     // also syncs the phase-locked tick and expires within <= 5ms.
     c.clear();
     driver.sleep(&c, Duration::from_millis(1500));
-    c.set_with_ttl("touched".into(), 4, NO_TTL);
+    c.with_ttl(NO_TTL).set("touched".into(), 4);
     assert!(!c.inner.shards[0].has_timed.load(Ordering::Acquire));
     let touch_base = ms.load(Ordering::Acquire);
-    assert!(c.touch_with_ttl("touched", Duration::from_millis(1200)));
+    assert!(c.with_ttl(Duration::from_millis(1200)).touch("touched"));
     assert!(c.inner.shards[0].has_timed.load(Ordering::Acquire));
 
     driver.sleep(&c, Duration::from_millis(1205));
@@ -1209,7 +1224,7 @@ fn test_lazy_slots_overflow_promotion() {
         .build_with_mock_clock(clock);
 
     // Insert only an overflow entry (> 4s): slots stay unallocated until promotion.
-    c.set_with_ttl("far".into(), 1, Duration::from_secs(7));
+    c.with_ttl(Duration::from_secs(7)).set("far".into(), 1);
     {
         let state = c.inner.shards[0].state.read().unwrap();
         assert!(
@@ -1229,7 +1244,7 @@ fn test_lazy_slots_overflow_promotion() {
 }
 
 #[test]
-fn test_nottl_overwrite_and_set_nx_lazy_clock() {
+fn test_nottl_overwrite_and_set_if_lazy_clock() {
     let (clock, ms) = Clock::mock();
     let reasons: Arc<Mutex<Vec<EvictReason>>> = Arc::new(Mutex::new(Vec::new()));
     let reasons_cb = Arc::clone(&reasons);
@@ -1243,16 +1258,16 @@ fn test_nottl_overwrite_and_set_nx_lazy_clock() {
         .build_with_mock_clock(clock.clone());
 
     // Overwrite a live TTL entry with NO_TTL -> Replaced.
-    c.set_with_ttl("k".into(), 1, Duration::from_secs(5));
-    c.set_with_ttl("k".into(), 2, NO_TTL);
+    c.with_ttl(Duration::from_secs(5)).set("k".into(), 1);
+    c.with_ttl(NO_TTL).set("k".into(), 2);
 
     // Overwrite a NO_TTL entry with NO_TTL -> Replaced (no clock needed).
-    c.set_with_ttl("k".into(), 3, NO_TTL);
+    c.with_ttl(NO_TTL).set("k".into(), 3);
 
-    // set_nx_with_ttl(NO_TTL) on a live NO_TTL key -> false.
-    assert!(!c.set_nx_with_ttl("k".into(), 4, NO_TTL));
+    // with_ttl(NO_TTL).set_if(|cur| cur.is_none()) on a live NO_TTL key -> false.
+    assert!(!c.with_ttl(NO_TTL).set_if("k".into(), 4, |cur| cur.is_none()));
 
-    // set_nx(NO_TTL) & set(NO_TTL) on lazily expired entries directly on a shard -> Expired.
+    // set_if(NO_TTL) & set(NO_TTL) on lazily expired entries directly on a shard -> Expired.
     let start_ms = clock.now_ms();
     let reasons_cb2 = Arc::clone(&reasons);
     let s = Shard::<String, i32>::new(
@@ -1271,7 +1286,7 @@ fn test_nottl_overwrite_and_set_nx_lazy_clock() {
         |_| {},
     );
     ms.fetch_add(1100, Ordering::AcqRel);
-    assert!(s.set_nx("exp".into(), 20, NO_TTL, |_| {}));
+    assert!(s.set_if("exp".into(), 20, NO_TTL, |cur| cur.is_none(), |_| {}));
 
     s.set(
         "exp2".into(),
@@ -1329,7 +1344,7 @@ fn test_notify_early_pruning() {
 
 #[test]
 fn test_early_wakeup_runs_before_old_value_callback_and_drop() {
-    // 1. Overwrite (set), capacity eviction (set), and set_nx capacity eviction
+    // 1. Overwrite (set), capacity eviction (set), and set_if capacity eviction
     // must all invoke notify BEFORE on_evict.
     let (clock, _ms) = Clock::mock();
     let start_ms = clock.now_ms();
@@ -1372,15 +1387,16 @@ fn test_early_wakeup_runs_before_old_value_callback_and_drop() {
     assert_eq!(order.lock().unwrap().as_slice(), &["notify", "evict:capacity"]);
     order.lock().unwrap().clear();
 
-    // 1c. set_nx triggering capacity eviction on a NO_TTL victim with a 20ms TTL
+    // 1c. set_if triggering capacity eviction on a NO_TTL victim with a 20ms TTL
     // -> notify before Capacity.
     s.clear(EvictReason::Deleted);
     order.lock().unwrap().clear();
     s.set("k3".into(), 4, NO_TTL, |_| {});
-    assert!(s.set_nx(
+    assert!(s.set_if(
         "k4".into(),
         5,
         Expiry::After(Duration::from_millis(20)),
+        |cur| cur.is_none(),
         |_| order.lock().unwrap().push("notify"),
     ));
     assert_eq!(
@@ -1427,14 +1443,14 @@ fn test_slow_or_panicking_replace_callback_does_not_delay_early_wakeup() {
             })
             .build();
 
-        c.set_with_ttl("k".into(), 1, NO_TTL);
+        c.with_ttl(NO_TTL).set("k".into(), 1);
         let start = Instant::now();
         // Run the replacing set in another thread so we can measure when Expired fires
         // while Replaced is still sleeping for 100ms.
         let c_ref = &c;
         thread::scope(|scope| {
             scope.spawn(move || {
-                c_ref.set_with_ttl("k".into(), 2, Duration::from_millis(20));
+                c_ref.with_ttl(Duration::from_millis(20)).set("k".into(), 2);
             });
             let (key, fired_at) = rx
                 .recv_timeout(Duration::from_millis(500))
@@ -1464,15 +1480,15 @@ fn test_slow_or_panicking_replace_callback_does_not_delay_early_wakeup() {
             })
             .build();
 
-        c.set_with_ttl("k1".into(), 1, NO_TTL);
+        c.with_ttl(NO_TTL).set("k1".into(), 1);
         let start = Instant::now();
         assert!(
             catch_unwind(AssertUnwindSafe(|| {
-                c.set_with_ttl("k1".into(), 2, Duration::from_millis(20));
+                c.with_ttl(Duration::from_millis(20)).set("k1".into(), 2);
             }))
             .is_err()
         );
-        c.set_with_ttl("k2".into(), 3, Duration::from_millis(50));
+        c.with_ttl(Duration::from_millis(50)).set("k2".into(), 3);
 
         let mut seen = Vec::new();
         for _ in 0..2 {
@@ -1529,7 +1545,7 @@ fn test_wheel_to_sub_promotion_updates_flag_and_reuses_sub_slot() {
         .build_with_mock_clock(clock);
 
     // Lands in 1s wheel slot 1 (bucket 1).
-    c.set_with_ttl("k".into(), 0, Duration::from_millis(1250));
+    c.with_ttl(Duration::from_millis(1250)).set("k".into(), 0);
     let ver_before = c.inner.shards[0].state.read().unwrap().items["k"].version;
     assert_ne!(ver_before & (1u64 << 63), 0, "expected IN_WHEEL_FLAG");
     assert_eq!(ver_before & (1u64 << 62), 0);
@@ -1548,8 +1564,8 @@ fn test_wheel_to_sub_promotion_updates_flag_and_reuses_sub_slot() {
     // Repeated same-sub-slot overwrites & touches must reuse the promoted slot
     // without growing zombies in sub_slots.
     for i in 1..=100 {
-        c.set_with_ttl("k".into(), i, Duration::from_millis(250));
-        assert!(c.touch_with_ttl("k", Duration::from_millis(250)));
+        c.with_ttl(Duration::from_millis(250)).set("k".into(), i);
+        assert!(c.with_ttl(Duration::from_millis(250)).touch("k"));
     }
     {
         let state = c.inner.shards[0].state.read().unwrap();
@@ -1575,7 +1591,7 @@ fn test_overflow_promotion_updates_flags_reuses_slots_and_drops_zombies() {
             .wheel_size(4)
             .build_with_mock_clock(clock);
 
-        c.set_with_ttl("far".into(), 0, Duration::from_secs(7));
+        c.with_ttl(Duration::from_secs(7)).set("far".into(), 0);
         let ver_overflow = c.inner.shards[0].state.read().unwrap().items["far"].version;
         assert_eq!(ver_overflow & (3u64 << 62), 0, "overflow has no tier flags");
 
@@ -1590,8 +1606,8 @@ fn test_overflow_promotion_updates_flags_reuses_slots_and_drops_zombies() {
 
         // Overwrite/touch within the same 1s bucket (3s remaining -> bucket 7) reuses slot.
         for i in 1..=50 {
-            c.set_with_ttl("far".into(), i, Duration::from_secs(3));
-            assert!(c.touch_with_ttl("far", Duration::from_secs(3)));
+            c.with_ttl(Duration::from_secs(3)).set("far".into(), i);
+            assert!(c.with_ttl(Duration::from_secs(3)).touch("far"));
         }
         {
             let state = c.inner.shards[0].state.read().unwrap();
@@ -1615,7 +1631,7 @@ fn test_overflow_promotion_updates_flags_reuses_slots_and_drops_zombies() {
             .wheel_size(4)
             .build_with_mock_clock(clock);
 
-        c.set_with_ttl("ghost".into(), 1, Duration::from_secs(7));
+        c.with_ttl(Duration::from_secs(7)).set("ghost".into(), 1);
         c.delete("ghost");
 
         driver.sleep(&c, Duration::from_secs(4));
@@ -1638,13 +1654,13 @@ fn test_busy_shard_pre_sorts_overflow_near_revolution() {
         .build_with_mock_clock(clock);
 
     // Unsorted overflow entries (> 20s).
-    c.set_with_ttl("o3".into(), 3, Duration::from_secs(120));
-    c.set_with_ttl("o1".into(), 1, Duration::from_secs(40));
-    c.set_with_ttl("o2".into(), 2, Duration::from_secs(80));
+    c.with_ttl(Duration::from_secs(120)).set("o3".into(), 3);
+    c.with_ttl(Duration::from_secs(40)).set("o1".into(), 1);
+    c.with_ttl(Duration::from_secs(80)).set("o2".into(), 2);
 
     // Keep every single 1s tick busy (did_work == true) from t=1..=15s.
     for s in 1..=15 {
-        c.set_with_ttl(format!("busy-{s}"), s, Duration::from_secs(s as u64));
+        c.with_ttl(Duration::from_secs(s as u64)).set(format!("busy-{s}"), s);
     }
 
     // Advance into the pre-revolution window (ticks_until_rev <= 10 at t=11s).
@@ -1655,4 +1671,267 @@ fn test_busy_shard_pre_sorts_overflow_near_revolution() {
         state.wheel.overflow_sorted,
         "expected busy shard to pre-sort overflow off-lock inside pre-revolution window"
     );
+}
+
+#[test]
+fn test_ttl_scope_copy_and_reuse() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let c = Cache::<String, String>::builder()
+        .shards(1)
+        .default_ttl(Duration::from_secs(60))
+        .wheel_size(60)
+        .build_with_mock_clock(clock);
+
+    // TtlScope must be Copy even when K and V are non-Copy (String).
+    let short = c.with_ttl(Duration::from_secs(2));
+    let short_copy = short;
+    short.set("a".into(), "1".into());
+    assert!(short_copy.set_if("b".into(), "2".into(), |cur| cur.is_none()));
+    assert!(short.touch("a"));
+    assert!(short_copy.touch_if("b", |v| v == "2"));
+
+    // Default TTL entry survives past 3s while short-scope entries expire.
+    c.set("long".into(), "3".into());
+    driver.sleep(&c, Duration::from_secs(3));
+    assert_eq!(c.get("a"), None);
+    assert_eq!(c.get("b"), None);
+    assert_eq!(c.get("long"), Some("3".into()));
+}
+
+#[test]
+fn test_set_if_semantics_and_off_lock_drop() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Snapshot {
+        ver: u64,
+        data: &'static str,
+    }
+
+    let (clock, ms) = Clock::mock();
+    let events: Arc<Mutex<Vec<(String, EvictReason)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let c = Cache::<String, Snapshot>::builder()
+        .shards(1)
+        .max_entries(2)
+        .default_ttl(Duration::from_secs(10))
+        .on_evict(move |k, _v, r| {
+            events_cb.lock().unwrap().push((k, r));
+        })
+        .build_with_mock_clock(clock.clone());
+
+    // 1. Update-only predicate (`cur.is_some()`) on absent key returns false without inserting.
+    assert!(!c.set_if(
+        "k".into(),
+        Snapshot { ver: 1, data: "a" },
+        |cur| cur.is_some(),
+    ));
+    assert_eq!(c.len(), 0);
+
+    // 2. Monotonic version guard: insert absent, reject stale version, accept newer version.
+    assert!(c.set_if(
+        "k".into(),
+        Snapshot { ver: 2, data: "v2" },
+        |cur| cur.is_none_or(|old| old.ver < 2),
+    ));
+    assert!(!c.set_if(
+        "k".into(),
+        Snapshot { ver: 1, data: "v1" },
+        |cur| cur.is_none_or(|old| old.ver < 1),
+    ));
+    assert_eq!(c.get("k"), Some(Snapshot { ver: 2, data: "v2" }));
+
+    assert!(c.set_if(
+        "k".into(),
+        Snapshot { ver: 3, data: "v3" },
+        |cur| cur.is_none_or(|old| old.ver < 3),
+    ));
+    assert_eq!(c.get("k"), Some(Snapshot { ver: 3, data: "v3" }));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("k".into(), EvictReason::Replaced)]
+    );
+    events.lock().unwrap().clear();
+
+    // 3. Lazily-expired entry is presented as `None` to pred; if pred returns false,
+    // the stale entry is eagerly removed and fires EvictReason::Expired.
+    ms.fetch_add(11_000, Ordering::AcqRel);
+    let mut saw_none = false;
+    assert!(!c.set_if(
+        "k".into(),
+        Snapshot { ver: 4, data: "v4" },
+        |cur| {
+            saw_none = cur.is_none();
+            cur.is_some()
+        },
+    ));
+    assert!(saw_none, "expected lazily expired entry presented as None");
+    assert_eq!(c.len(), 0);
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("k".into(), EvictReason::Expired)]
+    );
+
+    // 4. Rejected value in `set_if` must be dropped OUTSIDE the shard write lock.
+    struct DropProbe(Weak<CacheInner<u8, DropProbe>>, mpsc::Sender<bool>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            if let Some(inner) = self.0.upgrade() {
+                let _ = self.1.send(inner.shards[0].state.try_read().is_ok());
+            }
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let c2 = Cache::builder()
+        .shards(1)
+        .default_ttl(NO_TTL)
+        .build_with_mock_clock(clock);
+    let probe = || DropProbe(Arc::downgrade(&c2.inner), tx.clone());
+    // Reject on Vacant -> rejected value drops outside write lock.
+    assert!(!c2.set_if(1, probe(), |cur| cur.is_some()));
+    // Insert live, then reject on Occupied -> rejected value drops outside write lock.
+    c2.set(1, probe());
+    assert!(!c2.set_if(1, probe(), |cur| cur.is_none()));
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [true, true]);
+}
+
+#[test]
+fn test_touch_if_semantics() {
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let events: Arc<Mutex<Vec<(String, EvictReason)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let c = Cache::<String, u64>::builder()
+        .shards(1)
+        .default_ttl(Duration::from_secs(10))
+        .wheel_size(60)
+        .on_evict(move |k, _v, r| {
+            events_cb.lock().unwrap().push((k, r));
+        })
+        .build_with_mock_clock(clock);
+
+    // 1. Absent key returns false without invoking pred.
+    let mut called = false;
+    assert!(!c.touch_if("missing", |_| {
+        called = true;
+        true
+    }));
+    assert!(!called);
+
+    // 2. Live key with mismatched pred returns false and preserves original TTL.
+    c.with_ttl(Duration::from_secs(3)).set("conn".into(), 100);
+    driver.sleep(&c, Duration::from_secs(2));
+    assert!(!c.touch_if("conn", |&id| id == 999));
+    assert_eq!(
+        c.get_with_ttl("conn"),
+        Some((100, Expiry::After(Duration::from_secs(1))))
+    );
+
+    // 3. Live key with matching pred renews TTL.
+    assert!(c.touch_if("conn", |&id| id == 100));
+    assert_eq!(
+        c.get_with_ttl("conn"),
+        Some((100, Expiry::After(Duration::from_secs(10))))
+    );
+
+    // 4. Conditional delete via with_ttl(Duration::ZERO).touch_if:
+    // mismatched pred does NOT delete; matching pred deletes and fires Deleted.
+    assert!(!c.with_ttl(Duration::ZERO).touch_if("conn", |&id| id == 999));
+    assert!(c.has("conn"));
+    assert!(c.with_ttl(Duration::ZERO).touch_if("conn", |&id| id == 100));
+    assert!(!c.has("conn"));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("conn".into(), EvictReason::Deleted)]
+    );
+    events.lock().unwrap().clear();
+
+    // 5. Lazily-expired key returns false without calling pred and fires Expired.
+    c.with_ttl(Duration::from_secs(1)).set("stale".into(), 1);
+    ms.fetch_add(1100, Ordering::AcqRel);
+    let mut pred_called = false;
+    assert!(!c.touch_if("stale", |_| {
+        pred_called = true;
+        true
+    }));
+    assert!(!pred_called);
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("stale".into(), EvictReason::Expired)]
+    );
+}
+
+#[test]
+fn test_get_mut_with_semantics() {
+    // Non-Clone value to verify zero-copy in-place mutation works without V: Clone.
+    struct Counter {
+        count: u64,
+    }
+
+    let (clock, ms) = Clock::mock();
+    let mut driver = MockDriver::new(&clock, Arc::clone(&ms));
+    let events: Arc<Mutex<Vec<(String, EvictReason)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let c = Cache::<String, Counter>::builder()
+        .shards(1)
+        .wheel_size(60)
+        .on_evict(move |k, _v, r| {
+            events_cb.lock().unwrap().push((k, r));
+        })
+        .build_with_mock_clock(clock);
+
+    // 1. Absent key -> None without calling f.
+    assert_eq!(c.get_mut_with("missing", |v| v.count), None);
+
+    // 2. Live key -> modifies in place, returns R, preserves TTL, does not emit Replaced.
+    c.with_ttl(Duration::from_secs(5))
+        .set("c1".into(), Counter { count: 10 });
+    driver.sleep(&c, Duration::from_secs(2));
+
+    let next = c.get_mut_with("c1", |v| {
+        v.count += 5;
+        v.count
+    });
+    assert_eq!(next, Some(15));
+    assert_eq!(c.get_with("c1", |v| v.count), Some(15));
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "get_mut_with must not trigger Replaced"
+    );
+
+    // Original 5s TTL must still expire at t=5s (3s remaining).
+    driver.sleep(&c, Duration::from_secs(3));
+    assert_eq!(c.get_with("c1", |v| v.count), None);
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("c1".into(), EvictReason::Expired)]
+    );
+    events.lock().unwrap().clear();
+
+    // 3. Lazily-expired key -> None without calling f, removes entry and fires Expired.
+    c.with_ttl(Duration::from_secs(1))
+        .set("c2".into(), Counter { count: 1 });
+    ms.fetch_add(1100, Ordering::AcqRel);
+    let mut called = false;
+    assert_eq!(
+        c.get_mut_with("c2", |v| {
+            called = true;
+            v.count += 1;
+            v.count
+        }),
+        None
+    );
+    assert!(!called);
+    assert_eq!(c.len(), 0);
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &[("c2".into(), EvictReason::Expired)]
+    );
+
+    // 4. Closed cache -> None.
+    c.close();
+    assert_eq!(c.get_mut_with("c2", |v| v.count), None);
 }
